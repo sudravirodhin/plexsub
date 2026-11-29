@@ -573,34 +573,8 @@ def _interval_iou(
     return inter / union
 
 
-def _verify_cross_lingual_iou(
-    ref_cues: list[SubtitleCue],
-    cand_cues: list[SubtitleCue],
-    centers: list[float],
-) -> SyncCheckResult:
-    """Verify cross-lingual or VAD reference alignment using cue ratio and temporal IoU."""
-    ratio = len(cand_cues) / max(1, len(ref_cues))
-    if not (_CROSS_LINGUAL_MIN_RATIO <= ratio <= _CROSS_LINGUAL_MAX_RATIO):
-        return SyncCheckResult(
-            status="unsynced",
-            median_offset_sec=0.0,
-            offset_spread_sec=0.0,
-            matched_windows=0,
-            avg_similarity=0.0,
-            reason=(
-                f"Cross-lingual cue ratio {ratio:.2f} outside "
-                f"[{_CROSS_LINGUAL_MIN_RATIO:.2f}, {_CROSS_LINGUAL_MAX_RATIO:.2f}]"
-            ),
-        )
-
-    window_ious: list[float] = []
-    for center in centers:
-        win_start = max(0.0, center - _WINDOW_HALF_SEC)
-        win_end = center + _WINDOW_HALF_SEC
-        ref_ivs = _window_intervals(ref_cues, win_start, win_end)
-        cand_ivs = _window_intervals(cand_cues, win_start, win_end)
-        window_ious.append(_interval_iou(ref_ivs, cand_ivs))
-
+def _score_window_ious(window_ious: list[float]) -> SyncCheckResult:
+    """Evaluate per-window temporal IoU scores against single/multi-window thresholds."""
     threshold = (
         _CROSS_LINGUAL_SINGLE_IOU if len(window_ious) == 1 else _CROSS_LINGUAL_MULTI_IOU
     )
@@ -632,6 +606,60 @@ def _verify_cross_lingual_iou(
             f"({len(passing)}/{len(window_ious)} windows, avg_iou={avg_iou:.2f})"
         ),
     )
+
+
+def verify_windowed_cross_lingual_iou(
+    window_refs: list[tuple[float, float, list[SubtitleCue]]],
+    cand_cues: list[SubtitleCue],
+) -> SyncCheckResult:
+    """Verify candidate cues against per-window reference spans using temporal IoU."""
+    if not window_refs or not cand_cues:
+        return SyncCheckResult(
+            status="unsynced",
+            median_offset_sec=0.0,
+            offset_spread_sec=0.0,
+            matched_windows=0,
+            avg_similarity=0.0,
+            reason="No cues available for cross-lingual temporal verification",
+        )
+
+    window_ious: list[float] = []
+    for win_start, win_end, ref_cues in window_refs:
+        ref_ivs = _window_intervals(ref_cues, win_start, win_end)
+        cand_ivs = _window_intervals(cand_cues, win_start, win_end)
+        window_ious.append(_interval_iou(ref_ivs, cand_ivs))
+    return _score_window_ious(window_ious)
+
+
+def _verify_cross_lingual_iou(
+    ref_cues: list[SubtitleCue],
+    cand_cues: list[SubtitleCue],
+    centers: list[float],
+) -> SyncCheckResult:
+    """Verify cross-lingual or VAD reference alignment using cue ratio and temporal IoU."""
+    ratio = len(cand_cues) / max(1, len(ref_cues))
+    if not (_CROSS_LINGUAL_MIN_RATIO <= ratio <= _CROSS_LINGUAL_MAX_RATIO):
+        return SyncCheckResult(
+            status="unsynced",
+            median_offset_sec=0.0,
+            offset_spread_sec=0.0,
+            matched_windows=0,
+            avg_similarity=0.0,
+            reason=(
+                f"Cross-lingual cue ratio {ratio:.2f} outside "
+                f"[{_CROSS_LINGUAL_MIN_RATIO:.2f}, {_CROSS_LINGUAL_MAX_RATIO:.2f}]"
+            ),
+        )
+
+    window_ious: list[float] = []
+    for center in centers:
+        win_start = max(0.0, center - _WINDOW_HALF_SEC)
+        win_end = center + _WINDOW_HALF_SEC
+        ref_ivs = _window_intervals(ref_cues, win_start, win_end)
+        cand_ivs = _window_intervals(cand_cues, win_start, win_end)
+        window_ious.append(_interval_iou(ref_ivs, cand_ivs))
+
+    return _score_window_ious(window_ious)
 
 
 def verify_cues_against_reference(
@@ -708,4 +736,5 @@ __all__ = [
     "parse_srt_text",
     "sync_cues_with_alass",
     "verify_cues_against_reference",
+    "verify_windowed_cross_lingual_iou",
 ]

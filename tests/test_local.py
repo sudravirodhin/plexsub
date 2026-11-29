@@ -331,10 +331,16 @@ def test_local_scanner_end_to_end_resumable_and_bak(
     )
 
     transcriber = MagicMock()
-    transcriber.transcribe_window.return_value = [
-        SubtitleCue(1, 105.0, 108.0, "We should head back to town now."),
-        SubtitleCue(2, 110.0, 113.0, "Before the heavy storm hits tonight."),
-    ]
+
+    def _window_for_path(path: Path, **_kw: Any) -> list[SubtitleCue]:
+        if path == v_emb:
+            return [SubtitleCue(1, 1.0, 3.0, "Extracted line.")]
+        return [
+            SubtitleCue(1, 105.0, 108.0, "We should head back to town now."),
+            SubtitleCue(2, 110.0, 113.0, "Before the heavy storm hits tonight."),
+        ]
+
+    transcriber.transcribe_window.side_effect = _window_for_path
     transcriber.transcribe.return_value = [
         SubtitleCue(1, 2.0, 4.0, "Translated anime line."),
     ]
@@ -348,11 +354,15 @@ def test_local_scanner_end_to_end_resumable_and_bak(
     try:
         scanner = LocalScanner(cfg, store, transcriber, OllamaPostProcessor(cfg))
 
-        # First pass with run_asr=False extracts embedded, shifts OldMovie, marks RawShow needs_asr
+        # Pass 1 (run_asr=False): verifies embedded, shifts OldMovie, marks RawShow needs_asr
         first = scanner.scan(media_root, run_asr=False)
         by_name = {o.video_path.name: o for o in first}
         assert by_name["AnimeEp.mkv"].action == "extracted_embedded"
         assert (media_root / "AnimeEp.en.srt").is_file()
+        job_emb = store.get_job(local_mod._local_rating_key(v_emb))
+        assert job_emb is not None
+        assert job_emb.sub_source == "human_embedded"
+        assert job_emb.sync_confidence is not None
         assert by_name["OldMovie.mkv"].action == "shifted"
         assert (media_root / "OldMovie.en.srt.bak").is_file()
         assert "00:01:45,000" in old_srt.read_text(encoding="utf-8")
@@ -808,5 +818,296 @@ def test_subtitle_upgrader_caches_probe_metadata_and_skips_reprobe(
         assert scanned_job is not None
         assert scanned_job.duration_sec == pytest.approx(2400.0)
         assert scanned_job.audio_language == "ja"
+    finally:
+        store.close()
+
+
+def test_verify_srt_sync_cross_lingual_iou_fallback_and_english_guard(
+    tmp_path: Path,
+) -> None:
+    en_cues = [
+        SubtitleCue(1, 100.0, 104.0, "We should head back to town now."),
+        SubtitleCue(2, 300.0, 304.0, "Before the heavy storm hits tonight."),
+        SubtitleCue(3, 500.0, 504.0, "Pack up all the supplies quickly."),
+    ]
+
+    # Foreign-language ASR cues overlapping the same timestamps -> cross-lingual IoU passes.
+    ja_aligned = MagicMock()
+    ja_aligned.transcribe_window.side_effect = lambda _p, start_sec, duration_sec, **_kw: [
+        SubtitleCue(1, cue.start_sec + 0.1, cue.end_sec - 0.1, "日本語の台詞です。")
+        for cue in en_cues
+        if start_sec <= cue.start_sec <= start_sec + duration_sec
+    ]
+    res_ok = verify_srt_sync(
+        tmp_path / "ja.mkv",
+        en_cues,
+        ja_aligned,
+        duration_sec=600.0,
+        task="translate",
+        language_override="ja",
+    )
+    assert res_ok.status == "in_sync"
+    assert res_ok.matched_windows == 3
+
+    # Foreign-language ASR cues shifted far outside overlap -> cross-lingual IoU rejects.
+    ja_drifted = MagicMock()
+    ja_drifted.transcribe_window.side_effect = lambda _p, start_sec, duration_sec, **_kw: [
+        SubtitleCue(1, cue.start_sec + 18.0, cue.end_sec + 18.0, "日本語の台詞です。")
+        for cue in en_cues
+        if start_sec <= cue.start_sec + 18.0 <= start_sec + duration_sec
+    ]
+    res_bad_ja = verify_srt_sync(
+        tmp_path / "ja.mkv",
+        en_cues,
+        ja_drifted,
+        duration_sec=600.0,
+        task="translate",
+        language_override="ja",
+    )
+    assert res_bad_ja.status == "unsynced"
+
+    # English audio with same timestamps but completely different words MUST NOT pass via IoU.
+    en_mismatch = MagicMock()
+    en_mismatch.transcribe_window.side_effect = lambda _p, start_sec, duration_sec, **_kw: [
+        SubtitleCue(1, cue.start_sec, cue.end_sec, "Completely unrelated dialogue script.")
+        for cue in en_cues
+        if start_sec <= cue.start_sec <= start_sec + duration_sec
+    ]
+    res_bad_en = verify_srt_sync(
+        tmp_path / "en.mkv",
+        en_cues,
+        en_mismatch,
+        duration_sec=600.0,
+        task="transcribe",
+    )
+    assert res_bad_en.status == "unsynced"
+
+
+def test_local_scanner_embedded_constant_offset_and_unsynced_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    media_root = tmp_path / "Movies"
+    media_root.mkdir()
+    v_offset = media_root / "OffsetEmbedded.mkv"
+    v_bad = media_root / "BadEmbedded.mkv"
+    v_offset.write_bytes(b"offset")
+    v_bad.write_bytes(b"bad")
+
+    monkeypatch.setattr(
+        local_mod,
+        "probe_media_streams",
+        lambda *_a, **_kw: MediaProbe(580.0, 0, "en", 2, "srt", False),
+    )
+
+    emb_cues = [
+        SubtitleCue(1, 100.0, 103.0, "We should head back to town right now."),
+        SubtitleCue(2, 300.0, 303.0, "Everything looks stable in the engine room."),
+        SubtitleCue(3, 500.0, 503.0, "Let us finish packing all supplies soon."),
+    ]
+    monkeypatch.setattr(local_mod, "extract_embedded_subtitles", lambda _p, _idx: emb_cues)
+
+    transcriber = MagicMock()
+
+    def _win(path: Path, start_sec: float, duration_sec: float, **_kw: Any) -> list[SubtitleCue]:
+        if path == v_offset:
+            return [
+                SubtitleCue(1, c.start_sec + 4.0, c.end_sec + 4.0, c.text)
+                for c in emb_cues
+                if start_sec - 10.0 <= c.start_sec + 4.0 <= start_sec + duration_sec + 10.0
+            ]
+        return [
+            SubtitleCue(1, c.start_sec, c.end_sec, "Unrelated dialogue from a different show.")
+            for c in emb_cues
+            if start_sec - 10.0 <= c.start_sec <= start_sec + duration_sec + 10.0
+        ]
+
+    transcriber.transcribe_window.side_effect = _win
+    transcriber.transcribe.return_value = [
+        SubtitleCue(1, 10.0, 13.0, "Actual ASR fallback subtitle line."),
+    ]
+
+    cfg = Config(
+        subtitles=SubtitlesConfig(language="en"),
+        storage=StorageConfig(db_path=tmp_path / "plexsub.db"),
+    )
+    store = JobStore(cfg.storage.db_path)
+    store.init_schema()
+    try:
+        scanner = LocalScanner(cfg, store, transcriber, OllamaPostProcessor(cfg))
+
+        # Pass 1 (run_asr=False): shifts OffsetEmbedded, leaves BadEmbedded unwritten as needs_asr
+        first = scanner.scan(media_root, run_asr=False)
+        by_name_1 = {o.video_path.name: o for o in first}
+        assert by_name_1["OffsetEmbedded.mkv"].action == "shifted"
+        assert (media_root / "OffsetEmbedded.en.srt").is_file()
+        assert "00:01:44,000" in (media_root / "OffsetEmbedded.en.srt").read_text(encoding="utf-8")
+
+        job_off = store.get_job(local_mod._local_rating_key(v_offset))
+        assert job_off is not None
+        assert job_off.sub_source == "human_embedded"
+        assert job_off.sync_confidence is not None
+        assert job_off.sync_offset_sec == pytest.approx(4.0, abs=0.1)
+
+        assert by_name_1["BadEmbedded.mkv"].action == "needs_asr"
+        assert "unsynced" in by_name_1["BadEmbedded.mkv"].detail
+        assert not (media_root / "BadEmbedded.en.srt").exists()
+
+        # Pass 2 (run_asr=True): BadEmbedded falls back to ASR and commits ASR SRT
+        second = scanner.scan(media_root, run_asr=True)
+        by_name_2 = {o.video_path.name: o for o in second}
+        assert by_name_2["OffsetEmbedded.mkv"].action == "already_done"
+        assert by_name_2["BadEmbedded.mkv"].action == "transcribed"
+        assert "Actual ASR fallback subtitle line." in (
+            media_root / "BadEmbedded.en.srt"
+        ).read_text(encoding="utf-8")
+        job_bad = store.get_job(local_mod._local_rating_key(v_bad))
+        assert job_bad is not None and job_bad.sub_source == "asr"
+    finally:
+        store.close()
+
+
+def test_local_scanner_embedded_rescued_by_alass_and_opensubtitles_raw_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from plexsub.config import OpenSubtitlesConfig
+    from plexsub.models import SubtitleCandidate
+    from plexsub.transcribe import render_srt
+
+    media_root = tmp_path / "Movies"
+    media_root.mkdir()
+    v_emb_rescue = media_root / "EmbeddedAlassRescue.mkv"
+    v_os_raw = media_root / "OpenSubtitlesRawFallback.mkv"
+    v_os_fail = media_root / "OpenSubtitlesAllFail.mkv"
+    for v in (v_emb_rescue, v_os_raw, v_os_fail):
+        v.write_bytes(b"video-bytes")
+
+    fake_alass = tmp_path / "alass.exe"
+    fake_alass.write_bytes(b"fake-alass")
+
+    probes = {
+        v_emb_rescue: MediaProbe(580.0, 0, "en", 2, "srt", False),
+        v_os_raw: MediaProbe(600.0, 0, "en", None, None, False),
+        v_os_fail: MediaProbe(600.0, 0, "en", None, None, False),
+    }
+    monkeypatch.setattr(local_mod, "probe_media_streams", lambda p, *_a, **_kw: probes[p])
+
+    true_cues = [
+        SubtitleCue(1, 100.0, 103.0, "We should head back to town right now."),
+        SubtitleCue(2, 300.0, 303.0, "Everything looks stable in the engine room."),
+        SubtitleCue(3, 500.0, 503.0, "Let us finish packing all supplies soon."),
+    ]
+    # Non-uniform drift across windows (fails raw verify_srt_sync, rescued by alass)
+    drifted_emb = [
+        SubtitleCue(1, 70.0, 73.0, true_cues[0].text),
+        SubtitleCue(2, 320.0, 323.0, true_cues[1].text),
+        SubtitleCue(3, 540.0, 543.0, true_cues[2].text),
+    ]
+    monkeypatch.setattr(local_mod, "extract_embedded_subtitles", lambda _p, _idx: drifted_emb)
+    monkeypatch.setattr(
+        local_mod,
+        "build_vad_reference_cues",
+        lambda *_a, **_kw: [SubtitleCue(1, 100.0, 103.0, "speech")],
+    )
+
+    def _fake_alass(
+        _ref: list[SubtitleCue], cand: list[SubtitleCue], _bin: Path
+    ) -> list[SubtitleCue]:
+        if cand == drifted_emb:
+            return true_cues
+        # Simulate noisy VAD degrading OpenSubtitles download by shifting it +30s
+        return [
+            SubtitleCue(c.index, c.start_sec + 30.0, c.end_sec + 30.0, c.text)
+            for c in cand
+        ]
+
+    monkeypatch.setattr(local_mod, "sync_cues_with_alass", _fake_alass)
+
+    wrong_cues = [
+        SubtitleCue(1, 100.0, 103.0, "Unrelated dialogue from another film."),
+        SubtitleCue(2, 300.0, 303.0, "Nothing here matches spoken audio."),
+        SubtitleCue(3, 500.0, 503.0, "Completely different story altogether."),
+    ]
+    os_client = MagicMock()
+    os_client.has_quota_for_upgrade.return_value = True
+    os_client.search.side_effect = lambda p, **_kw: (
+        f"hash_{p.stem}",
+        [
+            SubtitleCandidate(
+                provider="opensubtitles",
+                file_id="fid_raw" if p == v_os_raw else "fid_fail",
+                release=p.stem,
+                language="en",
+                fps=23.976,
+                download_count=200,
+                from_trusted=True,
+                hearing_impaired=False,
+                moviehash_match=True,
+                score=95.0,
+            )
+        ],
+    )
+    os_client.download_srt.side_effect = lambda fid, **_kw: (
+        (render_srt(true_cues).encode("utf-8"), 19)
+        if fid == "fid_raw"
+        else (render_srt(wrong_cues).encode("utf-8"), 18)
+    )
+
+    transcriber = MagicMock()
+    transcriber.transcribe_window.side_effect = lambda _p, start_sec, duration_sec, **_kw: [
+        c
+        for c in true_cues
+        if start_sec - 10.0 <= c.start_sec <= start_sec + duration_sec + 10.0
+    ]
+    transcriber.transcribe.return_value = [
+        SubtitleCue(1, 5.0, 8.0, "Full ASR fallback subtitle."),
+    ]
+
+    cfg = Config(
+        subtitles=SubtitlesConfig(language="en"),
+        opensubtitles=OpenSubtitlesConfig(
+            enabled=True,
+            api_key="k",
+            username="u",
+            password="p",
+            alass_bin=str(fake_alass),
+        ),
+        storage=StorageConfig(db_path=tmp_path / "plexsub.db"),
+    )
+    store = JobStore(cfg.storage.db_path)
+    store.init_schema()
+    try:
+        scanner = LocalScanner(
+            cfg,
+            store,
+            transcriber,
+            OllamaPostProcessor(cfg),
+            opensubtitles=os_client,
+        )
+        outcomes = scanner.scan(media_root, run_asr=True)
+        by_name = {o.video_path.name: o for o in outcomes}
+
+        # Case A: drifted embedded track rescued by alass and re-verified
+        assert by_name["EmbeddedAlassRescue.mkv"].action == "shifted"
+        assert "alass-synced" in by_name["EmbeddedAlassRescue.mkv"].detail
+        assert "00:01:40,000" in (media_root / "EmbeddedAlassRescue.en.srt").read_text(
+            encoding="utf-8"
+        )
+        job_emb = store.get_job(local_mod._local_rating_key(v_emb_rescue))
+        assert job_emb is not None
+        assert job_emb.sub_source == "human_embedded"
+        assert job_emb.sync_confidence is not None
+
+        # Case B: alass degraded already-synced OpenSubtitles download; raw verify saved it
+        assert by_name["OpenSubtitlesRawFallback.mkv"].action == "downloaded_opensubtitles"
+        assert "00:01:40,000" in (media_root / "OpenSubtitlesRawFallback.en.srt").read_text(
+            encoding="utf-8"
+        )
+
+        # Case C: both alass and raw verify fail -> rejected and falls back to ASR
+        assert by_name["OpenSubtitlesAllFail.mkv"].action == "transcribed"
+        job_fail = store.get_job(local_mod._local_rating_key(v_os_fail))
+        assert job_fail is not None
+        assert job_fail.provider_status == "rejected_mismatch"
+        assert job_fail.sub_source == "asr"
     finally:
         store.close()

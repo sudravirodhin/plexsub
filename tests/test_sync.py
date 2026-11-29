@@ -27,6 +27,7 @@ from plexsub.sync import (
     parse_srt_text,
     sync_cues_with_alass,
     verify_cues_against_reference,
+    verify_windowed_cross_lingual_iou,
 )
 
 
@@ -442,3 +443,46 @@ def test_match_window_dialogue_directions_preserve_ref_minus_cand_sign() -> None
     )
     assert res_ref_outer is not None
     assert res_ref_outer[0] == pytest.approx(4.0, abs=0.05)
+
+
+def test_verify_windowed_cross_lingual_iou() -> None:
+    cand = [
+        _cue(1, 100.2, 104.8, "We need to investigate the signal"),
+        _cue(2, 300.0, 304.9, "Nobody leaves this station today"),
+        _cue(3, 500.1, 504.9, "Grab every medical kit from storage"),
+    ]
+    assert verify_windowed_cross_lingual_iou([], cand).status == "unsynced"
+    assert verify_windowed_cross_lingual_iou([(75.0, 125.0, cand)], []).status == "unsynced"
+
+    single_ok = verify_windowed_cross_lingual_iou(
+        [(75.0, 125.0, [_cue(1, 100.0, 105.0, "音声テスト")])],
+        cand,
+    )
+    assert single_ok.status == "in_sync"
+    assert single_ok.matched_windows == 1
+
+    single_low = verify_windowed_cross_lingual_iou(
+        [(75.0, 125.0, [_cue(1, 115.0, 120.0, "音声テスト")])],
+        cand,
+    )
+    assert single_low.status == "unsynced"
+
+    multi_refs = [
+        (75.0, 125.0, [_cue(1, 100.0, 105.0, "音声1")]),
+        (275.0, 325.0, [_cue(2, 300.0, 305.0, "音声2")]),
+        (475.0, 525.0, [_cue(3, 515.0, 520.0, "音声3")]),
+    ]
+    multi_ok = verify_windowed_cross_lingual_iou(multi_refs, cand)
+    assert multi_ok.status == "in_sync"
+    assert multi_ok.matched_windows == 2
+
+    multi_fail = verify_windowed_cross_lingual_iou(
+        [
+            (75.0, 125.0, [_cue(1, 100.0, 105.0, "音声1")]),
+            (275.0, 325.0, [_cue(2, 315.0, 320.0, "音声2")]),
+            (475.0, 525.0, [_cue(3, 515.0, 520.0, "音声3")]),
+        ],
+        cand,
+    )
+    assert multi_fail.status == "unsynced"
+    assert multi_fail.matched_windows == 1

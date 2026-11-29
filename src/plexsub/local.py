@@ -34,11 +34,13 @@ from plexsub.sync import (
     build_target_srt_path,
     build_vad_reference_cues,
     compute_sync_consensus,
+    count_non_latin_chars,
     match_window_dialogue,
     parse_srt,
     parse_srt_bytes,
     sync_cues_with_alass,
     verify_cues_against_reference,
+    verify_windowed_cross_lingual_iou,
 )
 from plexsub.transcribe import Transcriber, render_srt, write_srt_atomic
 
@@ -508,6 +510,7 @@ def verify_srt_sync(
 
     window_offsets: list[float] = []
     window_sims: list[float] = []
+    window_refs: list[tuple[float, float, list[SubtitleCue]]] = []
 
     for center in centers:
         win_start = max(0.0, center - 25.0)
@@ -521,6 +524,7 @@ def verify_srt_sync(
         )
         if not asr_cues:
             continue
+        window_refs.append((win_start, win_start + 50.0, asr_cues))
 
         matched = match_window_dialogue(
             asr_cues,
@@ -536,12 +540,20 @@ def verify_srt_sync(
             window_offsets.append(offset)
             window_sims.append(sim)
 
-    return compute_sync_consensus(
+    result = compute_sync_consensus(
         window_offsets,
         window_sims,
         max_offset_sec=max_offset_sec,
         max_shift_sec=max_shift_sec,
     )
+    if result.status == "unsynced" and window_refs:
+        asr_non_latin = sum(
+            count_non_latin_chars(c.text) for _ws, _we, cues in window_refs for c in cues
+        )
+        cand_non_latin = sum(count_non_latin_chars(c.text) for c in existing_cues)
+        if task == "translate" or (asr_non_latin >= 10 and cand_non_latin < 10):
+            return verify_windowed_cross_lingual_iou(window_refs, existing_cues)
+    return result
 
 
 def _is_plausible_full_dialogue(cues: list[SubtitleCue], duration_sec: float) -> bool:
@@ -647,6 +659,79 @@ class LocalScanner:
         write_srt_atomic(target_srt, content)
         return cues
 
+    def _verify_and_align_cues(
+        self,
+        video: Path,
+        cues: list[SubtitleCue],
+        probe: MediaProbe,
+        *,
+        alass_first: bool = False,
+    ) -> tuple[list[SubtitleCue], SyncCheckResult, bool]:
+        """Verify subtitle cues against audio, applying shift or alass alignment as needed.
+
+        Returns ``(final_cues, sync_result, was_modified)``.
+        """
+        task, lang_override = self._asr_params(probe)
+
+        def _verify(target_cues: list[SubtitleCue]) -> SyncCheckResult:
+            return verify_srt_sync(
+                video,
+                target_cues,
+                self._transcriber,
+                duration_sec=probe.duration_sec,
+                audio_stream_index=probe.audio_stream_index,
+                task=task,
+                language_override=lang_override,
+                max_offset_sec=self._config.subtitles.sync_max_offset_sec,
+                max_shift_sec=self._config.subtitles.sync_max_shift_sec,
+            )
+
+        def _try_alass() -> list[SubtitleCue] | None:
+            alass_bin = _resolve_alass_bin(self._config)
+            if alass_bin is None:
+                return None
+            try:
+                vad_ref = build_vad_reference_cues(
+                    video, audio_stream_index=probe.audio_stream_index
+                )
+                if vad_ref:
+                    return sync_cues_with_alass(vad_ref, cues, alass_bin)
+            except Exception as exc:
+                logger.warning("alass VAD alignment failed for %s: %s", video.name, exc)
+            return None
+
+        if alass_first:
+            aligned = _try_alass()
+            primary = aligned if aligned is not None else cues
+            sync_res = _verify(primary)
+            if sync_res.status == "in_sync":
+                return primary, sync_res, aligned is not None
+            if sync_res.status == "constant_offset":
+                return shift_cues(primary, sync_res.median_offset_sec), sync_res, True
+            if aligned is not None:
+                raw_res = _verify(cues)
+                if raw_res.status == "in_sync":
+                    return cues, raw_res, False
+                if raw_res.status == "constant_offset":
+                    return shift_cues(cues, raw_res.median_offset_sec), raw_res, True
+            return primary, sync_res, aligned is not None
+
+        sync_res = _verify(cues)
+        if sync_res.status == "in_sync":
+            return cues, sync_res, False
+        if sync_res.status == "constant_offset":
+            return shift_cues(cues, sync_res.median_offset_sec), sync_res, True
+
+        aligned = _try_alass()
+        if aligned is not None:
+            aligned_res = _verify(aligned)
+            if aligned_res.status == "in_sync":
+                return aligned, aligned_res, True
+            if aligned_res.status == "constant_offset":
+                return shift_cues(aligned, aligned_res.median_offset_sec), aligned_res, True
+            return cues, aligned_res, False
+        return cues, sync_res, False
+
     def _try_opensubtitles_for_new_video(
         self,
         key: str,
@@ -713,35 +798,10 @@ class LocalScanner:
             )
             return None
 
-        alass_bin = _resolve_alass_bin(self._config)
-        if alass_bin is not None:
-            try:
-                vad_ref = build_vad_reference_cues(
-                    video, audio_stream_index=probe.audio_stream_index
-                )
-                if vad_ref:
-                    cand_cues = sync_cues_with_alass(vad_ref, cand_cues, alass_bin)
-            except Exception as exc:
-                logger.warning("alass VAD alignment failed for %s: %s", video.name, exc)
-
-        task, lang_override = self._asr_params(probe)
-        sync_res = verify_srt_sync(
-            video,
-            cand_cues,
-            self._transcriber,
-            duration_sec=probe.duration_sec,
-            audio_stream_index=probe.audio_stream_index,
-            task=task,
-            language_override=lang_override,
-            max_offset_sec=self._config.subtitles.sync_max_offset_sec,
-            max_shift_sec=self._config.subtitles.sync_max_shift_sec,
+        final_cues, sync_res, _was_modified = self._verify_and_align_cues(
+            video, cand_cues, probe, alass_first=True
         )
-
-        if sync_res.status == "constant_offset":
-            final_cues = shift_cues(cand_cues, sync_res.median_offset_sec)
-        elif sync_res.status == "in_sync":
-            final_cues = cand_cues
-        else:
+        if sync_res.status not in {"in_sync", "constant_offset"}:
             self._store.record_provider_result(
                 key,
                 provider_name="opensubtitles",
@@ -870,17 +930,8 @@ class LocalScanner:
             return ScanOutcome(media_path, "in_sync", srt_path, "sync check skipped"), False
 
         cues = parse_srt(srt_path)
-        task, lang_override = self._asr_params(probe)
-        sync_res = verify_srt_sync(
-            media_path,
-            cues,
-            self._transcriber,
-            duration_sec=probe.duration_sec,
-            audio_stream_index=probe.audio_stream_index,
-            task=task,
-            language_override=lang_override,
-            max_offset_sec=self._config.subtitles.sync_max_offset_sec,
-            max_shift_sec=self._config.subtitles.sync_max_shift_sec,
+        final_cues, sync_res, was_modified = self._verify_and_align_cues(
+            media_path, cues, probe, alass_first=False
         )
         dest_srt = (
             build_target_srt_path(
@@ -892,12 +943,18 @@ class LocalScanner:
             else srt_path
         )
 
-        if sync_res.status == "in_sync":
-            if is_promoted_subdir:
+        if sync_res.status in {"in_sync", "constant_offset"}:
+            if was_modified or is_promoted_subdir:
+                if (
+                    was_modified
+                    and not is_promoted_subdir
+                    and self._config.subtitles.sync_backup_replaced
+                ):
+                    backup_file(dest_srt)
                 write_srt_atomic(
                     dest_srt,
                     render_srt(
-                        cues,
+                        final_cues,
                         max_chars=self._config.subtitles.max_line_chars,
                         max_lines=self._config.subtitles.max_lines,
                     ),
@@ -909,37 +966,15 @@ class LocalScanner:
                 sync_confidence=sync_res.avg_similarity,
                 sync_offset_sec=sync_res.median_offset_sec,
             )
+            if was_modified:
+                detail = (
+                    f"shifted {sync_res.median_offset_sec:+.2f}s ({sync_res.reason})"
+                    if sync_res.status == "constant_offset"
+                    else f"alass-synced ({sync_res.reason})"
+                )
+                return ScanOutcome(media_path, "shifted", dest_srt, detail), False
             action = "promoted_subs_srt" if is_promoted_subdir else "in_sync"
             return ScanOutcome(media_path, action, dest_srt, sync_res.reason), False
-
-        if sync_res.status == "constant_offset":
-            if not is_promoted_subdir and self._config.subtitles.sync_backup_replaced:
-                backup_file(dest_srt)
-            shifted = shift_cues(cues, sync_res.median_offset_sec)
-            write_srt_atomic(
-                dest_srt,
-                render_srt(
-                    shifted,
-                    max_chars=self._config.subtitles.max_line_chars,
-                    max_lines=self._config.subtitles.max_lines,
-                ),
-            )
-            self._store.mark_done(key, str(dest_srt))
-            self._store.update_analysis(
-                key,
-                sub_source=fallback_source,
-                sync_confidence=sync_res.avg_similarity,
-                sync_offset_sec=sync_res.median_offset_sec,
-            )
-            return (
-                ScanOutcome(
-                    media_path,
-                    "shifted",
-                    dest_srt,
-                    f"shifted {sync_res.median_offset_sec:+.2f}s ({sync_res.reason})",
-                ),
-                False,
-            )
 
         if not run_asr or (asr_limit is not None and asr_used >= asr_limit):
             return (
@@ -1095,36 +1130,78 @@ class LocalScanner:
                     self._config.subtitles.language,
                     self._config.subtitles.naming_suffix,
                 )
+                embedded_reject_reason: str | None = None
                 if (
                     self._config.subtitles.extract_embedded
                     and probe.embedded_text_sub_index is not None
                 ):
                     extracted = extract_embedded_subtitles(video, probe.embedded_text_sub_index)
                     if extracted and _is_plausible_full_dialogue(extracted, probe.duration_sec):
-                        rendered = render_srt(
-                            extracted,
-                            max_chars=self._config.subtitles.max_line_chars,
-                            max_lines=self._config.subtitles.max_lines,
-                        )
-                        if rendered.strip():
-                            write_srt_atomic(target_srt, rendered)
-                            self._store.mark_done(key, str(target_srt))
-                            self._store.update_analysis(
-                                key,
-                                sub_source="human_embedded",
-                                asr_risk_score=0.0,
-                                asr_risk_reason="embedded track",
+                        final_cues = extracted
+                        sync_res: SyncCheckResult | None = None
+                        was_modified = False
+                        if check_existing:
+                            final_cues, sync_res, was_modified = self._verify_and_align_cues(
+                                video, extracted, probe, alass_first=False
                             )
-                            outcome = ScanOutcome(
-                                video,
-                                "extracted_embedded",
-                                target_srt,
-                                f"{len(extracted)} cues from {probe.embedded_text_sub_codec}",
+                            if sync_res.status not in {"in_sync", "constant_offset"}:
+                                logger.warning(
+                                    "Embedded subtitle track for %s failed sync verification "
+                                    "(%s); falling back",
+                                    video.name,
+                                    sync_res.reason,
+                                )
+                                embedded_reject_reason = sync_res.reason
+
+                        if embedded_reject_reason is None:
+                            rendered = render_srt(
+                                final_cues,
+                                max_chars=self._config.subtitles.max_line_chars,
+                                max_lines=self._config.subtitles.max_lines,
                             )
-                            outcomes.append(outcome)
-                            if progress_cb is not None:
-                                progress_cb(idx, total, outcome)
-                            continue
+                            if rendered.strip():
+                                write_srt_atomic(target_srt, rendered)
+                                self._store.mark_done(key, str(target_srt))
+                                if sync_res is None:
+                                    risk_reason = "embedded track (sync check skipped)"
+                                elif was_modified:
+                                    risk_reason = "embedded track synced & verified"
+                                else:
+                                    risk_reason = "embedded track verified"
+                                self._store.update_analysis(
+                                    key,
+                                    sub_source="human_embedded",
+                                    sync_confidence=(
+                                        sync_res.avg_similarity if sync_res is not None else None
+                                    ),
+                                    sync_offset_sec=(
+                                        sync_res.median_offset_sec
+                                        if sync_res is not None
+                                        else None
+                                    ),
+                                    asr_risk_score=0.0,
+                                    asr_risk_reason=risk_reason,
+                                )
+                                action = "shifted" if was_modified else "extracted_embedded"
+                                detail = (
+                                    f"{len(final_cues)} cues from "
+                                    f"{probe.embedded_text_sub_codec}"
+                                )
+                                if sync_res is not None:
+                                    if was_modified:
+                                        sync_note = (
+                                            f"shifted {sync_res.median_offset_sec:+.2f}s"
+                                            if sync_res.status == "constant_offset"
+                                            else "alass-synced"
+                                        )
+                                        detail = f"{detail}, {sync_note} ({sync_res.reason})"
+                                    else:
+                                        detail = f"{detail} ({sync_res.reason})"
+                                outcome = ScanOutcome(video, action, target_srt, detail)
+                                outcomes.append(outcome)
+                                if progress_cb is not None:
+                                    progress_cb(idx, total, outcome)
+                                continue
                     elif extracted:
                         logger.info(
                             "Skipping sparse embedded track for %s (%d cues for %.0fs)",
@@ -1134,11 +1211,16 @@ class LocalScanner:
                         )
 
                 if not run_asr or (limit is not None and asr_used >= limit):
+                    detail = (
+                        f"unsynced embedded track ({embedded_reject_reason})"
+                        if embedded_reject_reason is not None
+                        else "asr skipped (--no-asr or --limit reached)"
+                    )
                     outcome = ScanOutcome(
                         video,
                         "needs_asr",
                         None,
-                        "asr skipped (--no-asr or --limit reached)",
+                        detail,
                     )
                     outcomes.append(outcome)
                     if progress_cb is not None:
@@ -1151,6 +1233,7 @@ class LocalScanner:
                     target_srt,
                     probe,
                     backup_existing=False,
+                    replaced_reason=embedded_reject_reason,
                 )
                 if outcome.action == "transcribed":
                     asr_used += 1
