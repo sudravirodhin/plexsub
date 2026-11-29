@@ -1,0 +1,27 @@
+# Dependencies, virtualenvs, and Python caches
+.venv/
+venv/
+__pycache__/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+
+# Downloaded native binaries, models, and external weights
+models/
+tools/
+
+# Volatile state, local secrets, logs, binaries, and lockfiles
+uv.lock
+plexsub.db*
+config.toml
+*.log
+*.bin
+*.exe
+*.dll
+*.pyd
+*.zip
+*.sqlite
+*.db
+*.pyc

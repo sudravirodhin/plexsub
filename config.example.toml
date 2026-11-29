@@ -1,0 +1,74 @@
+[plex]
+url = "http://127.0.0.1:32400"
+token = "YOUR_X_PLEX_TOKEN"
+libraries = ["Movies", "TV Shows"]
+
+[plex.path_map]
+"/data/movies" = "/mnt/media/movies"
+"/data/tv" = "/mnt/media/tv"
+
+[subtitles]
+language = "en"
+skip_if_embedded = true
+ignore_forced_embedded = true
+skip_if_sidecar_exists = true
+extract_embedded = true
+verify_existing_sync = true
+sync_max_offset_sec = 0.75
+sync_max_shift_sec = 15.0
+sync_backup_replaced = true
+naming_suffix = "{lang}.srt"
+max_line_chars = 42
+max_lines = 2
+
+[asr]
+backend = "faster-whisper"    # "faster-whisper" | "whisper-cpp"
+model = "deepdml/faster-whisper-large-v3-turbo-ct2"
+device = "cuda"
+compute_type = "float16"
+beam_size = 5
+vad_filter = true
+vad_min_silence_ms = 500
+model_idle_unload_sec = 300
+whisper_cpp_bin = ""
+whisper_cpp_model = ""
+whisper_cpp_threads = 8
+# whisper_cpp_gpu_device = "1"
+whisper_cpp_vad_model = ""
+
+[ollama]
+enabled = false
+url = "http://127.0.0.1:11434"
+model = "qwen2.5:14b"
+mode = "cleanup"              # "cleanup" | "translate"
+target_language = "en"
+batch_cues = 40
+timeout_sec = 120.0
+think = false
+temperature = 0.2
+
+[opensubtitles]
+enabled = false
+api_url = "https://api.opensubtitles.com/api/v1"
+api_key = ""
+username = ""
+password = ""
+user_agent = "plexsub v0.1.0"
+daily_upgrade_limit = 18
+quota_reserve = 2
+miss_cooldown_days = 30
+hearing_impaired = "include"  # "exclude" | "include" | "only"
+min_candidate_score = 25.0
+episode_title_min_similarity = 0.35
+min_duration_sec = 180.0
+strip_ads = true
+alass_bin = ""
+timeout_sec = 30.0
+
+[webhook]
+host = "0.0.0.0"
+port = 9191
+secret_query_key = ""
+
+[storage]
+db_path = "./plexsub.db"

@@ -1,0 +1,37 @@
+# Secrets, local configuration & runtime state
+config.toml
+.env
+.env.*
+plexsub.db
+plexsub.db-wal
+plexsub.db-shm
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.log
+*.bak
+
+# Downloaded binaries & model weights
+models/
+tools/
+*.bin
+*.exe
+*.dll
+*.pyd
+
+# Python environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+build/
+dist/
+*.egg-info/
+
+# OS artifacts
+.DS_Store
+Thumbs.db
