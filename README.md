@@ -68,3 +68,10 @@ Unit tests are hermetic and mock Plex, Ollama, OpenSubtitles, external binaries,
 ## License
 
 [MIT](LICENSE)
+
+---
+
+## Development Methodology & AI Disclosure
+
+> **Disclosure — AI-Assisted Development:**  
+> AI / LLMs were used in the development of this tool. I'm a developer by trade and worked on this with an LLM in my free time alongside testing and polish. Included here for transparency — the full source, spec, and test suite are open to inspect.
