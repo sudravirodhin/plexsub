@@ -737,3 +737,28 @@ def test_iter_audio_frames_tolerates_corrupt_packet_error(
     monkeypatch.setattr(transcribe_mod.av, "open", lambda _p: _DemuxContainer())
     pcm = transcribe_mod._decode_audio_pcm(tmp_path / "corrupt.avi", 0)
     assert pcm.size > 0
+
+
+def test_decode_audio_pcm_bytearray_multi_frame_and_window_clip(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    stream0 = object()
+    frames = [_make_stereo_audio_frame(480, 48_000) for _ in range(50)]
+    monkeypatch.setattr(
+        transcribe_mod.av,
+        "open",
+        lambda _p: _FakeContainer(audio_streams=[stream0], frames_by_stream={stream0: frames}),
+    )
+    full_pcm = transcribe_mod._decode_audio_pcm(tmp_path / "multi.mkv", 0)
+    assert full_pcm.dtype == np.float32
+    assert full_pcm.ndim == 1
+    assert 7_800 <= full_pcm.size <= 8_200
+
+    # Windowed decode clips accurately to duration_sec
+    win_pcm = transcribe_mod._decode_audio_pcm(
+        tmp_path / "multi.mkv", 0, start_sec=0.05, duration_sec=0.10
+    )
+    assert win_pcm.dtype == np.float32
+    assert win_pcm.ndim == 1
+    assert win_pcm.size == 1600

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import subprocess
+import sys
 from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
@@ -1016,3 +1018,20 @@ def test_analyze_and_upgrade_cli_and_status_sources(
         ["upgrade", str(media_root), "--priority", "bogus", "--config", str(cfg_path)],
     )
     assert res_bad_prio.exit_code == 2
+
+
+def test_cli_lazy_imports_defer_heavy_dependencies() -> None:
+    """Importing plexsub.cli and core helpers avoids loading ML/AV/web/Plex frameworks."""
+    probe_script = (
+        "import sys, plexsub.cli, plexsub.local, plexsub.transcribe, plexsub.plex; "
+        "heavy = ('faster_whisper', 'ctranslate2', 'av', 'fastapi', 'uvicorn', 'plexapi'); "
+        "loaded = [m for m in heavy if m in sys.modules]; "
+        "assert not loaded, f'Heavy modules loaded on startup: {loaded}'"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", probe_script],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr or proc.stdout

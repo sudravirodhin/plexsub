@@ -1111,3 +1111,370 @@ def test_local_scanner_embedded_rescued_by_alass_and_opensubtitles_raw_fallback(
         assert job_fail.sub_source == "asr"
     finally:
         store.close()
+
+
+def test_local_scanner_reuses_per_video_vad_window_and_pcm_caches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import httpx
+    import numpy as np
+
+    from plexsub import transcribe as transcribe_mod
+    from plexsub.config import AsrConfig, OpenSubtitlesConfig
+    from plexsub.models import SubtitleCandidate
+    from plexsub.transcribe import Transcriber, render_srt
+
+    media_root = tmp_path / "Movies"
+    media_root.mkdir()
+    video = media_root / "FallbackChain.2022.mkv"
+    video.write_bytes(b"video-bytes")
+
+    cli_bin = tmp_path / "whisper-cli.exe"
+    cli_bin.write_text("cli", encoding="utf-8")
+    srv_bin = tmp_path / "whisper-server.exe"
+    srv_bin.write_text("srv", encoding="utf-8")
+    model_path = tmp_path / "model.bin"
+    model_path.write_bytes(b"model")
+    alass_bin = tmp_path / "alass.exe"
+    alass_bin.write_bytes(b"alass")
+
+    monkeypatch.setattr(
+        local_mod,
+        "probe_media_streams",
+        lambda *_a, **_kw: MediaProbe(580.0, 0, "en", 2, "srt", False),
+    )
+
+    # Embedded SRT fails initial sync check and alass retry (non-uniformly shifted wrong cues)
+    bad_emb = [
+        SubtitleCue(1, 100.0, 103.0, "Completely wrong embedded dialogue line one."),
+        SubtitleCue(2, 300.0, 303.0, "Completely wrong embedded dialogue line two."),
+        SubtitleCue(3, 500.0, 503.0, "Completely wrong embedded dialogue line three."),
+    ]
+    bad_os = [
+        SubtitleCue(1, 100.0, 103.0, "Completely wrong opensubtitles dialogue line one."),
+        SubtitleCue(2, 300.0, 303.0, "Completely wrong opensubtitles dialogue line two."),
+        SubtitleCue(3, 500.0, 503.0, "Completely wrong opensubtitles dialogue line three."),
+    ]
+    monkeypatch.setattr(local_mod, "extract_embedded_subtitles", lambda _p, _idx: bad_emb)
+    monkeypatch.setattr(local_mod, "sync_cues_with_alass", lambda _ref, cand, _bin: list(cand))
+
+    decode_calls: list[tuple[float | None, float | None]] = []
+    vad_sizes: list[int] = []
+
+    def _fake_decode(
+        _path: Path,
+        audio_stream_index: int = 0,
+        *,
+        start_sec: float | None = None,
+        duration_sec: float | None = None,
+    ) -> Any:
+        decode_calls.append((start_sec, duration_sec))
+        total_sec = 120.0 if duration_sec is None else duration_sec
+        return np.zeros(int(total_sec * 16_000), dtype=np.float32)
+
+    def _fake_vad(pcm: Any, **_kw: Any) -> list[tuple[int, int]]:
+        vad_sizes.append(int(pcm.size))
+        return [(10 * 16_000, 14 * 16_000), (20 * 16_000, 24 * 16_000)]
+
+    monkeypatch.setattr(transcribe_mod, "_decode_audio_pcm", _fake_decode)
+    monkeypatch.setattr(transcribe_mod, "_compute_speech_windows", _fake_vad)
+
+    fake_proc = SimpleNamespace(
+        returncode=None,
+        poll=MagicMock(return_value=None),
+        terminate=MagicMock(),
+        wait=MagicMock(return_value=0),
+        kill=MagicMock(),
+    )
+    monkeypatch.setattr(transcribe_mod.subprocess, "Popen", lambda *_a, **_kw: fake_proc)
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/":
+            return httpx.Response(200, text="ok")
+        if request.url.path == "/inference":
+            return httpx.Response(
+                200,
+                json={
+                    "segments": [
+                        {"start": 0.5, "end": 2.5, "text": "Actual spoken words here."}
+                    ]
+                },
+            )
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(_handler)
+    real_client_cls = httpx.Client
+    monkeypatch.setattr(
+        transcribe_mod.httpx,
+        "Client",
+        lambda **_kw: real_client_cls(transport=transport),
+    )
+
+    os_client = MagicMock()
+    os_client.has_quota_for_upgrade.return_value = True
+    os_client.search.return_value = (
+        "hash_x",
+        [
+            SubtitleCandidate(
+                provider="opensubtitles",
+                file_id="fid_bad",
+                release="Release",
+                language="en",
+                fps=23.976,
+                download_count=100,
+                from_trusted=True,
+                hearing_impaired=False,
+                moviehash_match=True,
+                score=95.0,
+            )
+        ],
+    )
+    os_client.download_srt.return_value = (render_srt(bad_os).encode("utf-8"), 19)
+
+    cfg = Config(
+        subtitles=SubtitlesConfig(language="en"),
+        asr=AsrConfig(
+            backend="whisper-cpp",
+            whisper_cpp_bin=str(cli_bin),
+            whisper_cpp_model=str(model_path),
+            vad_filter=True,
+        ),
+        opensubtitles=OpenSubtitlesConfig(
+            enabled=True,
+            api_key="k",
+            username="u",
+            password="p",
+            alass_bin=str(alass_bin),
+        ),
+        storage=StorageConfig(db_path=tmp_path / "plexsub.db"),
+    )
+    store = JobStore(cfg.storage.db_path)
+    store.init_schema()
+    transcriber = Transcriber(cfg)
+    win_spy = MagicMock(wraps=transcriber.transcribe_window)
+    monkeypatch.setattr(transcriber, "transcribe_window", win_spy)
+    try:
+        scanner = LocalScanner(
+            cfg, store, transcriber, OllamaPostProcessor(cfg), opensubtitles=os_client
+        )
+        outcomes = scanner.scan(media_root, run_asr=True)
+        assert len(outcomes) == 1
+        assert outcomes[0].action == "transcribed"
+
+        # 3 initial window decodes + 1 full-movie decode reused by alass, OpenSubtitles & full ASR
+        full_decodes = [call for call in decode_calls if call == (None, None)]
+        assert len(full_decodes) == 1
+        assert len(decode_calls) == 4
+        # Full-movie Silero VAD runs once and is reused by whisper-server full ASR
+        full_vad_calls = [s for s in vad_sizes if s == 120 * 16_000]
+        window_vad_calls = [s for s in vad_sizes if s == 60 * 16_000]
+        assert len(full_vad_calls) == 1
+        assert len(window_vad_calls) == 3
+        # 3 windows transcribed once across 4 verify passes (raw/alass emb, alass/raw OS)
+        assert win_spy.call_count == 3
+        # Transient per-video caches are freed immediately after scan completes
+        assert scanner._video_cache is None
+        assert transcriber._media_cache is None
+    finally:
+        transcriber.unload()
+        store.close()
+
+
+def test_local_scanner_caches_vad_ref_across_alass_and_opensubtitles_fallback(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from plexsub.config import OpenSubtitlesConfig
+    from plexsub.models import SubtitleCandidate
+    from plexsub.transcribe import render_srt
+
+    media_root = tmp_path / "Movies"
+    media_root.mkdir()
+    video = media_root / "ReuseVad.2023.mkv"
+    video.write_bytes(b"video-bytes")
+    alass_bin = tmp_path / "alass.exe"
+    alass_bin.write_bytes(b"alass")
+
+    monkeypatch.setattr(
+        local_mod,
+        "probe_media_streams",
+        lambda *_a, **_kw: MediaProbe(580.0, 0, "en", 2, "srt", False),
+    )
+    bad_cues = [
+        SubtitleCue(1, 100.0, 103.0, "Wrong embedded dialogue line one."),
+        SubtitleCue(2, 300.0, 303.0, "Wrong embedded dialogue line two."),
+        SubtitleCue(3, 500.0, 503.0, "Wrong embedded dialogue line three."),
+    ]
+    monkeypatch.setattr(local_mod, "extract_embedded_subtitles", lambda _p, _idx: bad_cues)
+
+    vad_ref_calls = 0
+
+    def _fake_vad_ref(*_a: Any, **_kw: Any) -> list[SubtitleCue]:
+        nonlocal vad_ref_calls
+        vad_ref_calls += 1
+        return [SubtitleCue(1, 100.0, 103.0, "speech")]
+
+    monkeypatch.setattr(local_mod, "build_vad_reference_cues", _fake_vad_ref)
+    monkeypatch.setattr(local_mod, "sync_cues_with_alass", lambda _ref, cand, _bin: list(cand))
+
+    os_client = MagicMock()
+    os_client.has_quota_for_upgrade.return_value = True
+    os_client.search.return_value = (
+        "hash_v",
+        [
+            SubtitleCandidate(
+                provider="opensubtitles",
+                file_id="fid_1",
+                release="Release",
+                language="en",
+                fps=23.976,
+                download_count=100,
+                from_trusted=True,
+                hearing_impaired=False,
+                moviehash_match=True,
+                score=95.0,
+            )
+        ],
+    )
+    os_client.download_srt.return_value = (render_srt(bad_cues).encode("utf-8"), 19)
+
+    transcriber = MagicMock()
+    transcriber.transcribe_window.return_value = [
+        SubtitleCue(1, 100.0, 103.0, "Unrelated spoken dialogue.")
+    ]
+    transcriber.transcribe.return_value = [SubtitleCue(1, 5.0, 8.0, "Fallback ASR line.")]
+
+    cfg = Config(
+        subtitles=SubtitlesConfig(language="en"),
+        opensubtitles=OpenSubtitlesConfig(
+            enabled=True,
+            api_key="k",
+            username="u",
+            password="p",
+            alass_bin=str(alass_bin),
+        ),
+        storage=StorageConfig(db_path=tmp_path / "plexsub.db"),
+    )
+    store = JobStore(cfg.storage.db_path)
+    store.init_schema()
+    try:
+        scanner = LocalScanner(
+            cfg, store, transcriber, OllamaPostProcessor(cfg), opensubtitles=os_client
+        )
+        outcomes = scanner.scan(media_root, run_asr=True)
+        assert outcomes[0].action == "transcribed"
+        assert vad_ref_calls == 1
+        assert transcriber.transcribe_window.call_count == 3
+    finally:
+        store.close()
+
+
+def test_local_scanner_dry_run_caches_scandir_on_flat_directory(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+
+    media_root = tmp_path / "Movies"
+    media_root.mkdir()
+    for idx in range(200):
+        stem = f"Film_{idx:03d}"
+        (media_root / f"{stem}.mkv").write_bytes(b"v")
+        (media_root / f"{stem}.da.srt").write_text("1\n", encoding="utf-8")
+        (media_root / f"{stem}.en.forced.srt").write_text("1\n", encoding="utf-8")
+        if idx % 20 == 0:
+            (media_root / f"{stem}.en-US.srt").write_text("1\n", encoding="utf-8")
+
+    monkeypatch.setattr(
+        local_mod,
+        "probe_media_streams",
+        lambda *_a, **_kw: MediaProbe(1200.0, 0, "en", None, None, False),
+    )
+
+    scandir_calls = 0
+    real_scandir = os.scandir
+
+    def _counting_scandir(path: Any = ".") -> Any:
+        nonlocal scandir_calls
+        if Path(path) == media_root:
+            scandir_calls += 1
+        return real_scandir(path)
+
+    iterdir_calls = 0
+    real_iterdir = Path.iterdir
+
+    def _counting_iterdir(self_path: Path) -> Any:
+        nonlocal iterdir_calls
+        iterdir_calls += 1
+        return real_iterdir(self_path)
+
+    scan_dir_calls = 0
+    real_scan_dir = local_mod._scan_dir_listing
+
+    def _counting_scan_dir(parent: Path) -> Any:
+        nonlocal scan_dir_calls
+        scan_dir_calls += 1
+        return real_scan_dir(parent)
+
+    monkeypatch.setattr(local_mod.os, "scandir", _counting_scandir)
+    monkeypatch.setattr(Path, "iterdir", _counting_iterdir)
+    monkeypatch.setattr(local_mod, "_scan_dir_listing", _counting_scan_dir)
+
+    cfg = Config(
+        subtitles=SubtitlesConfig(language="en"),
+        storage=StorageConfig(db_path=tmp_path / "plexsub.db"),
+    )
+    store = JobStore(cfg.storage.db_path)
+    store.init_schema()
+    try:
+        scanner = LocalScanner(cfg, store, MagicMock(), OllamaPostProcessor(cfg))
+        outcomes = scanner.scan(media_root, dry_run=True)
+        assert len(outcomes) == 200
+        matched = [o for o in outcomes if o.srt_path is not None]
+        assert len(matched) == 10
+        assert iterdir_calls == 0
+        assert scan_dir_calls == 1
+        assert scandir_calls <= 3
+    finally:
+        store.close()
+
+
+def test_subtitle_upgrader_analyze_skips_unchanged_rows_and_preserves_updated_at(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from plexsub.local import SubtitleUpgrader
+    from plexsub.models import MediaItem
+
+    media_root = tmp_path / "Movies"
+    media_root.mkdir()
+    vid = media_root / "Film.2021.mkv"
+    vid.write_bytes(b"video-data")
+    srt = media_root / "Film.2021.en.srt"
+    srt.write_text("1\n00:00:01,000 --> 00:00:03,000\nClean subtitle.\n", encoding="utf-8")
+
+    store = JobStore(tmp_path / "plexsub.db")
+    store.init_schema()
+    try:
+        store.enqueue(
+            MediaItem("k1", "Local", "movie", vid.stem, str(vid), vid, 10, 10, 10, 0, False)
+        )
+        store.mark_done("k1", str(srt))
+        initial = store.get_job("k1")
+        assert initial is not None
+        orig_updated_at = initial.updated_at
+
+        cfg = Config(storage=StorageConfig(db_path=tmp_path / "plexsub.db"))
+        upgrader = SubtitleUpgrader(cfg, store, MagicMock())
+        batch_spy = MagicMock(wraps=store.update_analyses_batch)
+        monkeypatch.setattr(store, "update_analyses_batch", batch_spy)
+
+        counts_first = upgrader.analyze_library(media_root)
+        assert counts_first == {"asr": 1}
+        assert batch_spy.call_count == 1
+        after_first = store.get_job("k1")
+        assert after_first is not None and after_first.updated_at == orig_updated_at
+
+        # Repeat analyze without changes skips SQLite writes altogether
+        counts_second = upgrader.analyze_library(media_root)
+        assert counts_second == {"asr": 1}
+        assert batch_spy.call_count == 1
+    finally:
+        store.close()

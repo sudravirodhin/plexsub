@@ -12,20 +12,19 @@ import math
 import os
 import socket
 import subprocess
+import sys
 import tempfile
 import textwrap
 import time
 import wave
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
 
-import av
 import httpx
 import numpy as np
 import numpy.typing as npt
-from faster_whisper import WhisperModel
-from faster_whisper.vad import VadOptions, get_speech_timestamps
 
 from plexsub.config import Config
 from plexsub.models import SubtitleCue
@@ -34,6 +33,17 @@ logger = logging.getLogger(__name__)
 
 _TARGET_SAMPLE_RATE = 16_000
 _BLANK_AUDIO_MARKERS = {"[BLANK_AUDIO]", "(blank audio)", "[SILENCE]"}
+
+# Lazily populated to avoid importing faster_whisper/ctranslate2/PyAV on CLI startup.
+WhisperModel: Any = None
+VadOptions: Any = None
+get_speech_timestamps: Any = None
+
+
+def _get_av() -> Any:
+    """Resolve PyAV lazily via module attributes so monkeypatches to ``av`` apply."""
+    mod: Any = sys.modules[__name__]
+    return mod.av
 
 
 def format_timestamp(seconds: float) -> str:
@@ -278,6 +288,20 @@ def _compute_speech_windows(
     if pcm.size == 0:
         return []
 
+    global VadOptions, get_speech_timestamps
+    if VadOptions is None or get_speech_timestamps is None:
+        from faster_whisper.vad import (
+            VadOptions as _VadOptions,
+        )
+        from faster_whisper.vad import (
+            get_speech_timestamps as _get_speech_timestamps,
+        )
+
+        if VadOptions is None:
+            VadOptions = _VadOptions
+        if get_speech_timestamps is None:
+            get_speech_timestamps = _get_speech_timestamps
+
     speech = get_speech_timestamps(
         pcm,
         VadOptions(
@@ -320,12 +344,21 @@ def _iter_audio_frames(container: Any, target_stream: Any) -> Iterator[Any]:
         yield from container.decode(target_stream)
         return
 
+    av_mod = _get_av()
     for packet in container.demux(target_stream):
         try:
             decoded = packet.decode()
-        except av.FFmpegError:
+        except av_mod.FFmpegError:
             continue
         yield from decoded
+
+
+def _append_f32_bytes(buf: bytearray, arr: npt.NDArray[np.float32]) -> None:
+    """Append 1D float32 samples directly into ``buf`` as little-endian bytes."""
+    if arr.size == 0:
+        return
+    contig = np.ascontiguousarray(arr, dtype="<f4")
+    buf.extend(memoryview(contig).cast("B"))
 
 
 def _slice_window_chunk(
@@ -372,8 +405,9 @@ def _decode_audio_pcm(
     win_start = max(0.0, 0.0 if start_sec is None else start_sec)
     win_end = None if duration_sec is None else (win_start + duration_sec)
 
-    chunks: list[npt.NDArray[np.float32]] = []
-    with av.open(str(media_path)) as container:
+    av_mod = _get_av()
+    buf = bytearray()
+    with av_mod.open(str(media_path)) as container:
         audio_streams = container.streams.audio
         if not audio_streams:
             raise ValueError(f"No audio streams found in media file: {media_path}")
@@ -384,7 +418,7 @@ def _decode_audio_pcm(
             )
 
         target_stream = audio_streams[audio_stream_index]
-        resampler = av.AudioResampler(
+        resampler = av_mod.AudioResampler(
             format="flt",
             layout="mono",
             rate=_TARGET_SAMPLE_RATE,
@@ -403,59 +437,57 @@ def _decode_audio_pcm(
                     win_start,
                 )
 
-        if not windowed:
-            for frame in _iter_audio_frames(container, target_stream):
-                for resampled in resampler.resample(frame):
-                    arr = np.asarray(resampled.to_ndarray(), dtype=np.float32).reshape(-1)
-                    if arr.size > 0:
-                        chunks.append(arr)
-            for resampled in resampler.resample(None):
-                arr = np.asarray(resampled.to_ndarray(), dtype=np.float32).reshape(-1)
-                if arr.size > 0:
-                    chunks.append(arr)
-        else:
-            cursor_sec = 0.0
-            stop_decode = False
-            for frame in _iter_audio_frames(container, target_stream):
+        cursor_sec = 0.0
+        stop_decode = False
+
+        def _drain_resampler(resampled_frames: Iterable[Any]) -> bool:
+            nonlocal cursor_sec
+            for resampled in resampled_frames:
+                arr = np.asarray(resampled.to_ndarray(), dtype="<f4").reshape(-1)
+                if arr.size == 0:
+                    continue
+                if not windowed:
+                    _append_f32_bytes(buf, arr)
+                    continue
+                sliced, cursor_sec, reached_end = _slice_window_chunk(
+                    arr, cursor_sec, win_start, win_end
+                )
+                if sliced is not None:
+                    _append_f32_bytes(buf, sliced)
+                if reached_end:
+                    return True
+            return False
+
+        for frame in _iter_audio_frames(container, target_stream):
+            if windowed:
                 frame_pts = getattr(frame, "pts", None)
                 if frame_pts is not None and time_base is not None:
                     cursor_sec = float(frame_pts * time_base)
-                for resampled in resampler.resample(frame):
-                    arr = np.asarray(resampled.to_ndarray(), dtype=np.float32).reshape(-1)
-                    if arr.size == 0:
-                        continue
-                    sliced, cursor_sec, stop_decode = _slice_window_chunk(
-                        arr, cursor_sec, win_start, win_end
-                    )
-                    if sliced is not None:
-                        chunks.append(sliced)
-                    if stop_decode:
-                        break
-                if stop_decode:
-                    break
+            if _drain_resampler(resampler.resample(frame)):
+                stop_decode = True
+                break
 
-            if not stop_decode:
-                for resampled in resampler.resample(None):
-                    arr = np.asarray(resampled.to_ndarray(), dtype=np.float32).reshape(-1)
-                    if arr.size == 0:
-                        continue
-                    sliced, cursor_sec, stop_decode = _slice_window_chunk(
-                        arr, cursor_sec, win_start, win_end
-                    )
-                    if sliced is not None:
-                        chunks.append(sliced)
-                    if stop_decode:
-                        break
+        if not stop_decode:
+            _drain_resampler(resampler.resample(None))
 
-    if not chunks:
+    if not buf:
         return np.empty(0, dtype=np.float32)
 
-    pcm = np.concatenate(chunks).astype(np.float32, copy=False)
+    pcm = np.frombuffer(buf, dtype="<f4").astype(np.float32, copy=False)
     if duration_sec is not None:
         max_samples = max(0, int(round(duration_sec * _TARGET_SAMPLE_RATE)))
         if pcm.size > max_samples:
             pcm = pcm[:max_samples]
     return pcm
+
+
+@dataclass
+class _MediaAudioCache:
+    """Transient per-video PCM and VAD span cache released immediately after each file."""
+
+    media_path: Path
+    pcm_by_stream: dict[int, npt.NDArray[np.float32]] = field(default_factory=dict)
+    vad_by_stream: dict[tuple[int, int], list[tuple[int, int]]] = field(default_factory=dict)
 
 
 class Transcriber:
@@ -469,9 +501,87 @@ class Transcriber:
         self._wcpp_base_url: str | None = None
         self._wcpp_client: httpx.Client | None = None
         self._wcpp_atexit_registered = False
+        self._media_cache: _MediaAudioCache | None = None
+
+    def begin_media_cache(self, media_path: Path) -> None:
+        """Enable transient PCM and Silero VAD caching scoped to ``media_path``."""
+        self._media_cache = _MediaAudioCache(media_path=media_path)
+
+    def clear_media_cache(self) -> None:
+        """Release any cached per-video PCM buffer and VAD spans."""
+        self._media_cache = None
+
+    def get_or_decode_pcm(
+        self, media_path: Path, audio_stream_index: int = 0
+    ) -> npt.NDArray[np.float32]:
+        """Decode full 16 kHz mono PCM, reusing the active per-video cache when scoped."""
+        cache = self._media_cache
+        if cache is not None and cache.media_path == media_path:
+            cached = cache.pcm_by_stream.get(audio_stream_index)
+            if cached is not None:
+                return cached
+            pcm = _decode_audio_pcm(media_path, audio_stream_index=audio_stream_index)
+            cache.pcm_by_stream[audio_stream_index] = pcm
+            return pcm
+        return _decode_audio_pcm(media_path, audio_stream_index=audio_stream_index)
+
+    def get_or_compute_speech_windows(
+        self,
+        pcm: npt.NDArray[np.float32],
+        *,
+        media_path: Path | None = None,
+        audio_stream_index: int = 0,
+        min_silence_ms: int = 400,
+    ) -> list[tuple[int, int]]:
+        """Run Silero VAD, reusing cached windows when scoped to the same video/stream."""
+        cache = self._media_cache
+        if cache is not None and media_path is not None and cache.media_path == media_path:
+            key = (audio_stream_index, min_silence_ms)
+            cached = cache.vad_by_stream.get(key)
+            if cached is not None:
+                return cached
+            windows = _compute_speech_windows(pcm, min_silence_ms=min_silence_ms)
+            cache.vad_by_stream[key] = windows
+            return windows
+        return _compute_speech_windows(pcm, min_silence_ms=min_silence_ms)
+
+    def _get_window_pcm(
+        self,
+        media_path: Path,
+        *,
+        audio_stream_index: int,
+        start_sec: float,
+        duration_sec: float,
+    ) -> npt.NDArray[np.float32]:
+        if duration_sec <= 0.0:
+            return np.empty(0, dtype=np.float32)
+        cache = self._media_cache
+        if (
+            cache is not None
+            and cache.media_path == media_path
+            and audio_stream_index in cache.pcm_by_stream
+        ):
+            full_pcm = cache.pcm_by_stream[audio_stream_index]
+            start_idx = max(0, int(round(start_sec * _TARGET_SAMPLE_RATE)))
+            max_samples = max(0, int(round(duration_sec * _TARGET_SAMPLE_RATE)))
+            end_idx = min(full_pcm.size, start_idx + max_samples)
+            if end_idx <= start_idx:
+                return np.empty(0, dtype=np.float32)
+            return full_pcm[start_idx:end_idx]
+        return _decode_audio_pcm(
+            media_path,
+            audio_stream_index=audio_stream_index,
+            start_sec=start_sec,
+            duration_sec=duration_sec,
+        )
 
     def _ensure_model(self) -> Any:
         if self._model is None:
+            global WhisperModel
+            if WhisperModel is None:
+                from faster_whisper import WhisperModel as _WhisperModel
+
+                WhisperModel = _WhisperModel
             logger.info(
                 "Loading faster-whisper model %s (device=%s, compute_type=%s)",
                 self._config.asr.model,
@@ -507,6 +617,7 @@ class Transcriber:
 
     def unload(self) -> None:
         """Immediately release loaded models/servers and reclaim memory/VRAM."""
+        self.clear_media_cache()
         self._stop_whisper_server()
         self._model = None
         self._last_used_at = None
@@ -667,11 +778,22 @@ class Transcriber:
         *,
         language: str | None,
         task: Literal["transcribe", "translate"],
+        media_path: Path | None = None,
+        audio_stream_index: int = 0,
+        cache_vad: bool = False,
     ) -> list[SubtitleCue]:
         base_url, client = self._ensure_whisper_server(server_path, model_path)
         if self._config.asr.vad_filter and pcm.size > int(30.0 * _TARGET_SAMPLE_RATE):
             min_sil = min(400, self._config.asr.vad_min_silence_ms or 400)
-            windows = _compute_speech_windows(pcm, min_silence_ms=min_sil)
+            if cache_vad:
+                windows = self.get_or_compute_speech_windows(
+                    pcm,
+                    media_path=media_path,
+                    audio_stream_index=audio_stream_index,
+                    min_silence_ms=min_sil,
+                )
+            else:
+                windows = _compute_speech_windows(pcm, min_silence_ms=min_sil)
             if not windows:
                 return []
         else:
@@ -726,6 +848,9 @@ class Transcriber:
         *,
         language: str | None,
         task: Literal["transcribe", "translate"],
+        media_path: Path | None = None,
+        audio_stream_index: int = 0,
+        cache_vad: bool = False,
     ) -> list[SubtitleCue]:
         bin_raw = self._config.asr.whisper_cpp_bin.strip()
         model_raw = self._config.asr.whisper_cpp_model.strip()
@@ -744,7 +869,14 @@ class Transcriber:
         server_path = self._resolve_whisper_server_bin()
         if server_path is not None:
             return self._transcribe_with_whisper_server(
-                server_path, model_path, pcm, language=language, task=task
+                server_path,
+                model_path,
+                pcm,
+                language=language,
+                task=task,
+                media_path=media_path,
+                audio_stream_index=audio_stream_index,
+                cache_vad=cache_vad,
             )
 
         env = os.environ.copy()
@@ -835,7 +967,7 @@ class Transcriber:
         language_override: str | None = None,
     ) -> list[SubtitleCue]:
         """Decode ``audio_stream_index`` from ``media_path`` and transcribe it to cues."""
-        pcm = _decode_audio_pcm(media_path, audio_stream_index=audio_stream_index)
+        pcm = self.get_or_decode_pcm(media_path, audio_stream_index=audio_stream_index)
         if pcm.size == 0:
             return []
 
@@ -847,7 +979,12 @@ class Transcriber:
         effective_lang = raw_lang.strip() or None
         if self._config.asr.backend == "whisper-cpp":
             return self._transcribe_with_whisper_cpp(
-                pcm, language=effective_lang, task=task
+                pcm,
+                language=effective_lang,
+                task=task,
+                media_path=media_path,
+                audio_stream_index=audio_stream_index,
+                cache_vad=True,
             )
         return self._transcribe_with_faster_whisper(
             pcm, language=effective_lang, task=task
@@ -865,7 +1002,7 @@ class Transcriber:
     ) -> list[SubtitleCue]:
         """Decode a time window from ``media_path``, transcribe it, and shift timestamps."""
         win_start = max(0.0, start_sec)
-        pcm = _decode_audio_pcm(
+        pcm = self._get_window_pcm(
             media_path,
             audio_stream_index=audio_stream_index,
             start_sec=win_start,
@@ -882,7 +1019,10 @@ class Transcriber:
         effective_lang = raw_lang.strip() or None
         if self._config.asr.backend == "whisper-cpp":
             cues = self._transcribe_with_whisper_cpp(
-                pcm, language=effective_lang, task=task
+                pcm,
+                language=effective_lang,
+                task=task,
+                cache_vad=False,
             )
         else:
             cues = self._transcribe_with_faster_whisper(
@@ -898,6 +1038,14 @@ class Transcriber:
             )
             for cue in cues
         ]
+
+
+def __getattr__(name: str) -> Any:
+    if name == "av":
+        av_mod = importlib.import_module("av")
+        globals()["av"] = av_mod
+        return av_mod
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 __all__ = [

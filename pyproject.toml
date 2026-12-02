@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "plexsub"
-version = "0.1.0"
+version = "0.1.1"
 description = "Local CLI, Plex Pass webhook daemon, and OpenSubtitles + alass upgrader generating synced sidecar .srt subtitles via faster-whisper/whisper.cpp and optional Ollama post-processing."
 readme = "README.md"
 license = { text = "MIT" }

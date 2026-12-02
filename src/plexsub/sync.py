@@ -10,7 +10,7 @@ from collections import Counter
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 from plexsub.models import QualityReport, SubtitleCue
 from plexsub.transcribe import (
@@ -19,6 +19,10 @@ from plexsub.transcribe import (
     _decode_audio_pcm,
     render_srt,
 )
+
+if TYPE_CHECKING:
+    import numpy as np
+    import numpy.typing as npt
 
 _SRT_TIMING_RE = re.compile(
     r"^\s*(\d{1,2}:\d{2}:\d{2}[,.]\d{1,3})\s*-->\s*(\d{1,2}:\d{2}:\d{2}[,.]\d{1,3})"
@@ -420,10 +424,19 @@ def build_vad_reference_cues(
     media_path: Path,
     *,
     audio_stream_index: int = 0,
+    pcm: npt.NDArray[np.float32] | None = None,
+    speech_windows: list[tuple[int, int]] | None = None,
 ) -> list[SubtitleCue]:
     """Extract Silero VAD speech windows from media audio as synthetic SRT cues."""
-    audio = _decode_audio_pcm(media_path, audio_stream_index=audio_stream_index)
-    windows = _compute_speech_windows(audio)
+    if speech_windows is not None:
+        windows = speech_windows
+    else:
+        audio = (
+            pcm
+            if pcm is not None
+            else _decode_audio_pcm(media_path, audio_stream_index=audio_stream_index)
+        )
+        windows = _compute_speech_windows(audio)
     cues: list[SubtitleCue] = []
     for start_sample, end_sample in windows:
         start_sec = max(0.0, start_sample / _TARGET_SAMPLE_RATE)

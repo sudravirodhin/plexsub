@@ -486,3 +486,36 @@ def test_verify_windowed_cross_lingual_iou() -> None:
     )
     assert multi_fail.status == "unsynced"
     assert multi_fail.matched_windows == 1
+
+
+def test_build_vad_reference_cues_reuses_supplied_pcm_and_windows(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    def _fail(*_a: Any, **_kw: Any) -> Any:
+        raise AssertionError("Should not re-decode or re-run VAD when cached values are passed")
+
+    monkeypatch.setattr(sync_mod, "_decode_audio_pcm", _fail)
+    monkeypatch.setattr(sync_mod, "_compute_speech_windows", _fail)
+
+    cues = build_vad_reference_cues(
+        tmp_path / "movie.mkv",
+        speech_windows=[(16_000, 48_000)],
+    )
+    assert cues == [SubtitleCue(index=1, start_sec=1.0, end_sec=3.0, text="speech")]
+
+    # Passing pre-decoded pcm still runs _compute_speech_windows once without decoding
+    vad_called = False
+
+    def _fake_windows(_pcm: Any) -> list[tuple[int, int]]:
+        nonlocal vad_called
+        vad_called = True
+        return [(0, 32_000)]
+
+    monkeypatch.setattr(sync_mod, "_compute_speech_windows", _fake_windows)
+    cues_from_pcm = build_vad_reference_cues(
+        tmp_path / "movie.mkv",
+        pcm=np.zeros(32_000, dtype=np.float32),
+    )
+    assert vad_called is True
+    assert cues_from_pcm == [SubtitleCue(index=1, start_sec=0.0, end_sec=2.0, text="speech")]

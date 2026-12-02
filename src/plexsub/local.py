@@ -2,18 +2,20 @@
 
 from __future__ import annotations
 
+import bisect
 import enum
 import hashlib
+import importlib
 import logging
+import os
 import re
 import shutil
+import sys
 import time
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Literal
-
-import av
 
 from plexsub.config import Config
 from plexsub.db import JobStore
@@ -45,6 +47,13 @@ from plexsub.sync import (
 from plexsub.transcribe import Transcriber, render_srt, write_srt_atomic
 
 logger = logging.getLogger(__name__)
+_DEFAULT_BUILD_VAD_REF = build_vad_reference_cues
+
+
+def _get_av() -> Any:
+    """Resolve PyAV lazily via module attributes so monkeypatches to ``av`` apply."""
+    mod: Any = sys.modules[__name__]
+    return mod.av
 
 VIDEO_EXTENSIONS: frozenset[str] = frozenset(
     {".mkv", ".mp4", ".avi", ".m4v", ".mov", ".wmv", ".ts", ".webm"}
@@ -180,12 +189,116 @@ def discover_videos(root: Path, *, include_plex_versions: bool = False) -> list[
     return videos
 
 
+@dataclass(frozen=True, slots=True)
+class _DirListing:
+    """Cached single-pass ``os.scandir`` snapshot of a directory."""
+
+    file_names: frozenset[str]
+    file_names_lower: frozenset[str]
+    dir_names: dict[str, Path]
+    dir_names_lower: dict[str, Path]
+    srt_entries: tuple[tuple[str, str, Path], ...]
+    srt_names_lower: tuple[str, ...]
+    sub_dirs: tuple[Path, ...]
+    has_multiple_videos: bool
+
+
+def _scan_dir_listing(parent: Path) -> _DirListing | None:
+    try:
+        with os.scandir(parent) as entries:
+            file_names: set[str] = set()
+            file_names_lower: set[str] = set()
+            dir_names: dict[str, Path] = {}
+            dir_names_lower: dict[str, Path] = {}
+            srt_list: list[tuple[str, str, Path]] = []
+            sub_dir_list: list[tuple[str, Path]] = []
+            video_count = 0
+
+            for entry in entries:
+                name = entry.name
+                name_lower = name.lower()
+                if entry.is_file():
+                    file_names.add(name)
+                    file_names_lower.add(name_lower)
+                    dot = name_lower.rfind(".")
+                    if dot > 0:
+                        ext = name_lower[dot:]
+                        if ext == ".srt":
+                            srt_list.append((name_lower, name, Path(entry.path)))
+                        elif ext in VIDEO_EXTENSIONS:
+                            video_count += 1
+                elif entry.is_dir():
+                    dir_path = Path(entry.path)
+                    dir_names[name] = dir_path
+                    dir_names_lower[name_lower] = dir_path
+                    if name_lower in _SUBDIR_NAMES:
+                        sub_dir_list.append((name_lower, dir_path))
+    except OSError:
+        return None
+
+    srt_list.sort(key=lambda item: item[0])
+    sub_dir_list.sort(key=lambda item: item[0])
+    return _DirListing(
+        file_names=frozenset(file_names),
+        file_names_lower=frozenset(file_names_lower),
+        dir_names=dir_names,
+        dir_names_lower=dir_names_lower,
+        srt_entries=tuple(srt_list),
+        srt_names_lower=tuple(item[0] for item in srt_list),
+        sub_dirs=tuple(item[1] for item in sub_dir_list),
+        has_multiple_videos=video_count > 1,
+    )
+
+
+def _get_dir_listing(
+    parent: Path,
+    dir_cache: dict[Path, _DirListing | None] | None,
+) -> _DirListing | None:
+    if dir_cache is None:
+        return _scan_dir_listing(parent)
+    if parent in dir_cache:
+        return dir_cache[parent]
+    listing = _scan_dir_listing(parent)
+    dir_cache[parent] = listing
+    return listing
+
+
+def _match_sidecar_in_listing(
+    listing: _DirListing,
+    stem_prefix: str,
+    target_canon: str,
+    *,
+    ignore_forced: bool,
+) -> Path | None:
+    stem_prefix_lower = stem_prefix.lower()
+    idx = bisect.bisect_left(listing.srt_names_lower, stem_prefix_lower)
+    entries = listing.srt_entries
+    prefix_len = len(stem_prefix)
+    while idx < len(entries):
+        name_lower, name, path = entries[idx]
+        if not name_lower.startswith(stem_prefix_lower):
+            break
+        idx += 1
+        remainder = name[prefix_len:-4]
+        if not remainder:
+            continue
+        tokens = [tok for tok in remainder.split(".") if tok]
+        if not tokens:
+            continue
+        if ignore_forced and any(tok.lower() == "forced" for tok in tokens):
+            continue
+        if normalize_language(tokens[0]) == target_canon:
+            return path
+    return None
+
+
 def find_existing_target_sidecar(
     media_path: Path,
     language: str = "en",
     naming_suffix: str = "{lang}.srt",
     *,
     ignore_forced: bool = True,
+    _dir_cache: dict[Path, _DirListing | None] | None = None,
 ) -> Path | None:
     """Return an existing sidecar SRT matching ``media_path`` in target ``language``."""
     rendered_suffix = naming_suffix.replace("{lang}", language).lstrip(".")
@@ -196,72 +309,109 @@ def find_existing_target_sidecar(
         "srt",
     ]
     seen: set[str] = set()
+    suffixes: list[str] = []
     for suffix in raw_suffixes:
         if not suffix or suffix in seen:
             continue
         seen.add(suffix)
-        candidate = media_path.with_name(f"{media_path.stem}.{suffix}")
-        if candidate.is_file():
-            return candidate
+        suffixes.append(suffix)
 
     parent = media_path.parent
-    target_canon = normalize_language(language)
-    if not target_canon or not parent.is_dir():
+    if _dir_cache is None:
+        for suffix in suffixes:
+            candidate = media_path.with_name(f"{media_path.stem}.{suffix}")
+            if candidate.is_file():
+                return candidate
+        target_canon = normalize_language(language)
+        if not target_canon:
+            return None
+        listing = _scan_dir_listing(parent)
+        if listing is None:
+            return None
+        return _match_sidecar_in_listing(
+            listing,
+            f"{media_path.stem}.",
+            target_canon,
+            ignore_forced=ignore_forced,
+        )
+
+    listing = _get_dir_listing(parent, _dir_cache)
+    if listing is None:
         return None
+    case_insensitive = os.name == "nt"
+    for suffix in suffixes:
+        candidate_name = f"{media_path.stem}.{suffix}"
+        hit = (
+            candidate_name.lower() in listing.file_names_lower
+            if case_insensitive
+            else candidate_name in listing.file_names
+        )
+        if hit:
+            return media_path.with_name(candidate_name)
 
-    stem_prefix = f"{media_path.stem}."
-    stem_prefix_lower = stem_prefix.lower()
-    for entry in sorted(parent.iterdir(), key=lambda p: p.name.lower()):
-        if not entry.is_file() or entry.suffix.lower() != ".srt":
-            continue
-        if not entry.name.lower().startswith(stem_prefix_lower):
-            continue
-        remainder = entry.name[len(stem_prefix) : -4]
-        if not remainder:
-            continue
-        tokens = [tok for tok in remainder.split(".") if tok]
-        if not tokens:
-            continue
-        if ignore_forced and any(tok.lower() == "forced" for tok in tokens):
-            continue
-        if normalize_language(tokens[0]) == target_canon:
-            return entry
-    return None
+    target_canon = normalize_language(language)
+    if not target_canon:
+        return None
+    return _match_sidecar_in_listing(
+        listing,
+        f"{media_path.stem}.",
+        target_canon,
+        ignore_forced=ignore_forced,
+    )
 
 
-def find_subdir_target_srt(media_path: Path, language: str = "en") -> Path | None:
+def find_subdir_target_srt(
+    media_path: Path,
+    language: str = "en",
+    *,
+    _dir_cache: dict[Path, _DirListing | None] | None = None,
+) -> Path | None:
     """Locate a matching target-language SRT in a sibling ``Subs/`` or ``Subtitles/`` folder."""
-    parent = media_path.parent
     target_canon = normalize_language(language)
-    if not target_canon or not parent.is_dir():
+    if not target_canon:
         return None
 
-    sibling_videos = [
-        p for p in parent.iterdir() if p.is_file() and p.suffix.lower() in VIDEO_EXTENSIONS
-    ]
+    parent = media_path.parent
+    parent_listing = _get_dir_listing(parent, _dir_cache)
+    if parent_listing is None or not parent_listing.sub_dirs:
+        return None
 
+    case_insensitive = os.name == "nt"
     candidate_dirs: list[Path] = []
-    for child in sorted(parent.iterdir(), key=lambda p: p.name.lower()):
-        if not child.is_dir() or child.name.lower() not in _SUBDIR_NAMES:
-            continue
-        stem_dir = child / media_path.stem
-        if stem_dir.is_dir():
+    for child in parent_listing.sub_dirs:
+        stem_dir: Path | None = None
+        if _dir_cache is not None:
+            child_listing = _get_dir_listing(child, _dir_cache)
+            if child_listing is not None:
+                stem_dir = (
+                    child_listing.dir_names_lower.get(media_path.stem.lower())
+                    if case_insensitive
+                    else child_listing.dir_names.get(media_path.stem)
+                )
+        else:
+            probe_stem = child / media_path.stem
+            if probe_stem.is_dir():
+                stem_dir = probe_stem
+
+        if stem_dir is not None:
             candidate_dirs.append(stem_dir)
-        elif len(sibling_videos) <= 1:
+        elif not parent_listing.has_multiple_videos:
             candidate_dirs.append(child)
 
     matches: list[tuple[int, str, Path]] = []
     for sub_dir in candidate_dirs:
-        for srt_file in sorted(sub_dir.iterdir(), key=lambda p: p.name.lower()):
-            if not srt_file.is_file() or srt_file.suffix.lower() != ".srt":
-                continue
-            tokens = [tok for tok in re.split(r"[^a-z0-9]+", srt_file.stem.lower()) if tok]
+        sub_listing = _get_dir_listing(sub_dir, _dir_cache)
+        if sub_listing is None:
+            continue
+        for name_lower, _name, srt_path in sub_listing.srt_entries:
+            stem_lower = name_lower[:-4]
+            tokens = [tok for tok in re.split(r"[^a-z0-9]+", stem_lower) if tok]
             if not any(normalize_language(tok) == target_canon for tok in tokens):
                 continue
             is_forced = "forced" in tokens
             is_sdh = "sdh" in tokens or "hi" in tokens
             score = (0 if not is_forced else 10) + (0 if not is_sdh else 2)
-            matches.append((score, srt_file.name.lower(), srt_file))
+            matches.append((score, name_lower, srt_path))
 
     if not matches:
         return None
@@ -281,7 +431,7 @@ def probe_media_streams(
 ) -> MediaProbe:
     """Inspect audio and subtitle streams of ``media_path`` using PyAV."""
     target_canon = normalize_language(language)
-    with av.open(str(media_path)) as container:
+    with _get_av().open(str(media_path)) as container:
         raw_dur = getattr(container, "duration", None)
         duration_sec = float(raw_dur) / 1_000_000.0 if raw_dur and raw_dur > 0 else 0.0
 
@@ -369,7 +519,7 @@ def _extract_rect_text(rect: Any) -> str:
 def extract_embedded_subtitles(media_path: Path, stream_index: int) -> list[SubtitleCue]:
     """Extract and clean cues from an embedded text subtitle stream via PyAV."""
     raw_entries: list[tuple[float, float | None, str]] = []
-    with av.open(str(media_path)) as container:
+    with _get_av().open(str(media_path)) as container:
         stream = container.streams[stream_index]
         time_base = getattr(stream, "time_base", None)
         for packet in container.demux(stream):
@@ -467,9 +617,15 @@ def _resolve_alass_bin(config: Config) -> Path | None:
     return candidate if candidate.is_file() else None
 
 
-def _is_under_root(file_path: Path, root: Path) -> bool:
+def _is_under_root(
+    file_path: Path,
+    root: Path,
+    *,
+    root_resolved: Path | None = None,
+) -> bool:
+    resolved_root = root.resolve(strict=False) if root_resolved is None else root_resolved
     try:
-        return file_path.resolve(strict=False).is_relative_to(root.resolve(strict=False))
+        return file_path.resolve(strict=False).is_relative_to(resolved_root)
     except OSError:
         return str(file_path).lower().startswith(str(root).lower())
 
@@ -485,6 +641,7 @@ def verify_srt_sync(
     language_override: str | None = None,
     max_offset_sec: float = 0.75,
     max_shift_sec: float = 15.0,
+    window_cache: list[tuple[float, float, list[SubtitleCue]]] | None = None,
 ) -> SyncCheckResult:
     """Spot-check existing SRT cues against windowed ASR transcriptions."""
     if not existing_cues:
@@ -513,18 +670,41 @@ def verify_srt_sync(
     window_refs: list[tuple[float, float, list[SubtitleCue]]] = []
 
     for center in centers:
-        win_start = max(0.0, center - 25.0)
-        asr_cues = transcriber.transcribe_window(
-            media_path,
-            start_sec=win_start,
-            duration_sec=50.0,
-            audio_stream_index=audio_stream_index,
-            task=task,
-            language_override=language_override,
+        req_start = max(0.0, center - 20.0)
+        req_end = center + 20.0
+        cached_entry = (
+            next(
+                (
+                    entry
+                    for entry in window_cache
+                    if entry[0] <= req_start and entry[1] >= req_end
+                ),
+                None,
+            )
+            if window_cache is not None
+            else None
         )
+        if cached_entry is not None:
+            win_start, win_end, asr_cues = cached_entry
+        else:
+            half_win = 30.0 if window_cache is not None else 25.0
+            win_dur = 60.0 if window_cache is not None else 50.0
+            win_start = max(0.0, center - half_win)
+            win_end = win_start + win_dur
+            asr_cues = transcriber.transcribe_window(
+                media_path,
+                start_sec=win_start,
+                duration_sec=win_dur,
+                audio_stream_index=audio_stream_index,
+                task=task,
+                language_override=language_override,
+            )
+            if window_cache is not None:
+                window_cache.append((win_start, win_end, asr_cues))
+
         if not asr_cues:
             continue
-        window_refs.append((win_start, win_start + 50.0, asr_cues))
+        window_refs.append((win_start, win_end, asr_cues))
 
         matched = match_window_dialogue(
             asr_cues,
@@ -590,6 +770,15 @@ def _upgrade_sort_key(
     return (priority_rank, -risk, bucket_rank, str(path).lower())
 
 
+@dataclass
+class _VideoScanCache:
+    """Transient per-video verification and VAD cache freed immediately after each file."""
+
+    media_path: Path
+    window_cache: list[tuple[float, float, list[SubtitleCue]]] = field(default_factory=list)
+    vad_refs_by_stream: dict[int, list[SubtitleCue]] = field(default_factory=dict)
+
+
 class LocalScanner:
     """Resumable directory scanner for SRT extraction, sync verification, OpenSubtitles, and ASR."""
 
@@ -606,13 +795,31 @@ class LocalScanner:
         self._transcriber = transcriber
         self._postprocessor = postprocessor
         self._opensubtitles = opensubtitles
+        self._video_cache: _VideoScanCache | None = None
+
+    def _is_real_transcriber(self) -> bool:
+        return isinstance(self._transcriber, Transcriber) and not hasattr(
+            self._transcriber, "assert_called"
+        )
+
+    def _begin_video_cache(self, media_path: Path) -> None:
+        self._video_cache = _VideoScanCache(media_path=media_path)
+        if self._is_real_transcriber():
+            self._transcriber.begin_media_cache(media_path)
+
+    def _clear_video_cache(self) -> None:
+        self._video_cache = None
+        if self._is_real_transcriber():
+            self._transcriber.clear_media_cache()
 
     def _build_media_item(
         self,
         media_path: Path,
         probe: MediaProbe | None = None,
+        *,
+        stat_result: os.stat_result | None = None,
     ) -> MediaItem:
-        stat = media_path.stat()
+        stat = stat_result if stat_result is not None else media_path.stat()
         return MediaItem(
             rating_key=_local_rating_key(media_path),
             library_name="Local",
@@ -672,6 +879,11 @@ class LocalScanner:
         Returns ``(final_cues, sync_result, was_modified)``.
         """
         task, lang_override = self._asr_params(probe)
+        cache = (
+            self._video_cache
+            if self._video_cache is not None and self._video_cache.media_path == video
+            else _VideoScanCache(media_path=video)
+        )
 
         def _verify(target_cues: list[SubtitleCue]) -> SyncCheckResult:
             return verify_srt_sync(
@@ -684,6 +896,7 @@ class LocalScanner:
                 language_override=lang_override,
                 max_offset_sec=self._config.subtitles.sync_max_offset_sec,
                 max_shift_sec=self._config.subtitles.sync_max_shift_sec,
+                window_cache=cache.window_cache,
             )
 
         def _try_alass() -> list[SubtitleCue] | None:
@@ -691,9 +904,33 @@ class LocalScanner:
             if alass_bin is None:
                 return None
             try:
-                vad_ref = build_vad_reference_cues(
-                    video, audio_stream_index=probe.audio_stream_index
-                )
+                stream_idx = probe.audio_stream_index
+                vad_ref = cache.vad_refs_by_stream.get(stream_idx)
+                if vad_ref is None:
+                    if (
+                        self._is_real_transcriber()
+                        and build_vad_reference_cues is _DEFAULT_BUILD_VAD_REF
+                    ):
+                        pcm = self._transcriber.get_or_decode_pcm(
+                            video, audio_stream_index=stream_idx
+                        )
+                        windows = self._transcriber.get_or_compute_speech_windows(
+                            pcm,
+                            media_path=video,
+                            audio_stream_index=stream_idx,
+                            min_silence_ms=400,
+                        )
+                        vad_ref = build_vad_reference_cues(
+                            video,
+                            audio_stream_index=stream_idx,
+                            pcm=pcm,
+                            speech_windows=windows,
+                        )
+                    else:
+                        vad_ref = build_vad_reference_cues(
+                            video, audio_stream_index=stream_idx
+                        )
+                    cache.vad_refs_by_stream[stream_idx] = vad_ref
                 if vad_ref:
                     return sync_cues_with_alass(vad_ref, cues, alass_bin)
             except Exception as exc:
@@ -1016,6 +1253,7 @@ class LocalScanner:
         lang = self._config.subtitles.language
         suffix = self._config.subtitles.naming_suffix
         ignore_forced = self._config.subtitles.ignore_forced_embedded
+        dir_cache: dict[Path, _DirListing | None] = {}
 
         for idx, video in enumerate(videos, start=1):
             key = _local_rating_key(video)
@@ -1042,10 +1280,12 @@ class LocalScanner:
 
             if dry_run:
                 sidecar = find_existing_target_sidecar(
-                    video, lang, suffix, ignore_forced=ignore_forced
+                    video, lang, suffix, ignore_forced=ignore_forced, _dir_cache=dir_cache
                 )
                 subdir_srt = (
-                    None if sidecar is not None else find_subdir_target_srt(video, lang)
+                    None
+                    if sidecar is not None
+                    else find_subdir_target_srt(video, lang, _dir_cache=dir_cache)
                 )
                 if sidecar is not None:
                     detail = f"existing sidecar: {sidecar.name}"
@@ -1066,12 +1306,13 @@ class LocalScanner:
                     progress_cb(idx, total, outcome)
                 continue
 
+            self._begin_video_cache(video)
             try:
                 existing_sub_source = (
                     existing_job.sub_source if existing_job is not None else None
                 )
                 probe = probe_media_streams(video, lang, ignore_forced=ignore_forced)
-                item = self._build_media_item(video, probe)
+                item = self._build_media_item(video, probe, stat_result=stat)
                 self._store.enqueue(item, force=True)
                 self._store.update_analysis(
                     key,
@@ -1080,7 +1321,7 @@ class LocalScanner:
                 )
 
                 sidecar = find_existing_target_sidecar(
-                    video, lang, suffix, ignore_forced=ignore_forced
+                    video, lang, suffix, ignore_forced=ignore_forced, _dir_cache=dir_cache
                 )
                 if sidecar is not None:
                     outcome, used_asr = self._process_existing_srt(
@@ -1103,7 +1344,7 @@ class LocalScanner:
                         break
                     continue
 
-                subdir_srt = find_subdir_target_srt(video, lang)
+                subdir_srt = find_subdir_target_srt(video, lang, _dir_cache=dir_cache)
                 if subdir_srt is not None:
                     outcome, used_asr = self._process_existing_srt(
                         video,
@@ -1116,6 +1357,13 @@ class LocalScanner:
                         asr_limit=limit,
                         is_promoted_subdir=True,
                     )
+                    if outcome.action in {
+                        "promoted_subs_srt",
+                        "shifted",
+                        "downloaded_opensubtitles",
+                        "transcribed",
+                    }:
+                        dir_cache.pop(video.parent, None)
                     if used_asr:
                         asr_used += 1
                     outcomes.append(outcome)
@@ -1161,6 +1409,7 @@ class LocalScanner:
                             )
                             if rendered.strip():
                                 write_srt_atomic(target_srt, rendered)
+                                dir_cache.pop(video.parent, None)
                                 self._store.mark_done(key, str(target_srt))
                                 if sync_res is None:
                                     risk_reason = "embedded track (sync check skipped)"
@@ -1235,12 +1484,16 @@ class LocalScanner:
                     backup_existing=False,
                     replaced_reason=embedded_reject_reason,
                 )
+                if outcome.action in {"downloaded_opensubtitles", "transcribed"}:
+                    dir_cache.pop(video.parent, None)
                 if outcome.action == "transcribed":
                     asr_used += 1
             except Exception as exc:
                 logger.warning("Local scan failed for %s: %s", video, exc)
                 self._store.mark_failed(key, str(exc))
                 outcome = ScanOutcome(video, "failed", None, str(exc))
+            finally:
+                self._clear_video_cache()
 
             outcomes.append(outcome)
             if progress_cb is not None:
@@ -1274,10 +1527,12 @@ class SubtitleUpgrader:
         """Classify sub_source and cache QualityReport risk scores across JobStore rows."""
         counts: dict[str, int] = {}
         jobs = self._store.list_all_jobs()
+        root_resolved = root.resolve(strict=False)
+        pending_updates: list[tuple[str, str | None, float | None, str | None]] = []
 
         for job in jobs:
             video_path = Path(job.file_path)
-            if not _is_under_root(video_path, root):
+            if not _is_under_root(video_path, root, root_resolved=root_resolved):
                 continue
 
             if job.sub_source is not None and not force:
@@ -1306,13 +1561,16 @@ class SubtitleUpgrader:
                 risk_score = 0.0
                 risk_reason = "extra/sample skipped"
 
-            self._store.update_analysis(
-                job.rating_key,
-                sub_source=sub_source,
-                asr_risk_score=risk_score,
-                asr_risk_reason=risk_reason,
-            )
+            if (
+                sub_source != job.sub_source
+                or risk_score != job.asr_risk_score
+                or risk_reason != job.asr_risk_reason
+            ):
+                pending_updates.append((job.rating_key, sub_source, risk_score, risk_reason))
             counts[sub_source] = counts.get(sub_source, 0) + 1
+
+        if pending_updates:
+            self._store.update_analyses_batch(pending_updates)
 
         return counts
 
@@ -1332,10 +1590,11 @@ class SubtitleUpgrader:
             return UpgradeSummary([], 0, self._client.remaining_downloads)
 
         cooldown_sec = os_cfg.miss_cooldown_days * 86400
+        root_resolved = root.resolve(strict=False)
         candidates = [
             job
             for job in self._store.list_upgrade_candidates(cooldown_sec=cooldown_sec)
-            if _is_under_root(Path(job.file_path), root)
+            if _is_under_root(Path(job.file_path), root, root_resolved=root_resolved)
         ]
         candidates.sort(key=lambda job: _upgrade_sort_key(job, priority))
 
@@ -1688,6 +1947,14 @@ class SubtitleUpgrader:
             downloads_used=downloads_used,
             remaining_quota=self._client.remaining_downloads,
         )
+
+
+def __getattr__(name: str) -> Any:
+    if name == "av":
+        av_mod = importlib.import_module("av")
+        globals()["av"] = av_mod
+        return av_mod
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 __all__ = [

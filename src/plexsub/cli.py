@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import logging
 import re
 import sqlite3
@@ -11,34 +12,50 @@ import tomllib
 from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Annotated
+from typing import TYPE_CHECKING, Annotated, Any
 
 import typer
-import uvicorn
 from pydantic import ValidationError
 from rich.console import Console
 from rich.table import Table
 
 from plexsub.config import Config
 from plexsub.db import JobStore
-from plexsub.local import (
-    LocalScanner,
-    ScanOutcome,
-    SubtitleUpgrader,
-    UpgradeOutcome,
-    backup_file,
-    parse_srt,
-)
 from plexsub.models import JobStatus, MediaItem
-from plexsub.opensubtitles import OpenSubtitlesClient
-from plexsub.plex import PlexClient
-from plexsub.postprocess import OllamaPostProcessor
-from plexsub.sync import count_non_latin_chars
-from plexsub.transcribe import Transcriber, render_srt, write_srt_atomic
-from plexsub.webhook import create_app
-from plexsub.worker import SubtitleWorker
+
+if TYPE_CHECKING:
+    from plexsub.local import LocalScanner, ScanOutcome, SubtitleUpgrader, UpgradeOutcome
+    from plexsub.opensubtitles import OpenSubtitlesClient
+    from plexsub.plex import PlexClient
+    from plexsub.postprocess import OllamaPostProcessor
+    from plexsub.transcribe import Transcriber
+    from plexsub.worker import SubtitleWorker
 
 logger = logging.getLogger(__name__)
+
+_LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
+    "uvicorn": ("uvicorn", None),
+    "LocalScanner": ("plexsub.local", "LocalScanner"),
+    "ScanOutcome": ("plexsub.local", "ScanOutcome"),
+    "SubtitleUpgrader": ("plexsub.local", "SubtitleUpgrader"),
+    "UpgradeOutcome": ("plexsub.local", "UpgradeOutcome"),
+    "backup_file": ("plexsub.local", "backup_file"),
+    "parse_srt": ("plexsub.local", "parse_srt"),
+    "OpenSubtitlesClient": ("plexsub.opensubtitles", "OpenSubtitlesClient"),
+    "PlexClient": ("plexsub.plex", "PlexClient"),
+    "OllamaPostProcessor": ("plexsub.postprocess", "OllamaPostProcessor"),
+    "count_non_latin_chars": ("plexsub.sync", "count_non_latin_chars"),
+    "Transcriber": ("plexsub.transcribe", "Transcriber"),
+    "render_srt": ("plexsub.transcribe", "render_srt"),
+    "write_srt_atomic": ("plexsub.transcribe", "write_srt_atomic"),
+    "create_app": ("plexsub.webhook", "create_app"),
+    "SubtitleWorker": ("plexsub.worker", "SubtitleWorker"),
+}
+
+
+def _cli_attr(name: str) -> Any:
+    """Resolve lazy CLI dependencies via module attributes so test patches apply."""
+    return getattr(sys.modules[__name__], name)
 
 app = typer.Typer(
     name="plexsub",
@@ -100,10 +117,12 @@ def _build_worker(
     config: Config, store: JobStore
 ) -> tuple[PlexClient, Transcriber, SubtitleWorker]:
     """Instantiate PlexClient, Transcriber, OllamaPostProcessor, and SubtitleWorker."""
-    plex = PlexClient(config)
-    transcriber = Transcriber(config)
-    postprocessor = OllamaPostProcessor(config)
-    worker = SubtitleWorker(config, store, plex, transcriber, postprocessor)
+    plex: PlexClient = _cli_attr("PlexClient")(config)
+    transcriber: Transcriber = _cli_attr("Transcriber")(config)
+    postprocessor: OllamaPostProcessor = _cli_attr("OllamaPostProcessor")(config)
+    worker: SubtitleWorker = _cli_attr("SubtitleWorker")(
+        config, store, plex, transcriber, postprocessor
+    )
     return plex, transcriber, worker
 
 
@@ -150,9 +169,9 @@ def _enqueue_libraries(
             added_after = existing.last_added_at if existing is not None else None
 
         items = plex.iter_library_items(lib_name, added_after=added_after)
-        for item in items:
-            result = store.enqueue(item, force=force)
-            outcomes[result] = outcomes.get(result, 0) + 1
+        lib_outcomes = store.enqueue_many(items, force=force)
+        for key, count in lib_outcomes.items():
+            outcomes[key] = outcomes.get(key, 0) + count
 
         _advance_library_watermark(
             store,
@@ -294,7 +313,7 @@ def sync(
     target_libraries = list(library) if library else list(config.plex.libraries)
 
     if dry_run:
-        plex = PlexClient(config)
+        plex: PlexClient = _cli_attr("PlexClient")(config)
         preview_items: list[MediaItem] = []
         for lib_name in target_libraries:
             if all_items:
@@ -387,9 +406,9 @@ def serve(
             if not items:
                 return
 
+            store.enqueue_many(items)
             by_library: dict[str, list[MediaItem]] = {}
             for item in items:
-                store.enqueue(item)
                 by_library.setdefault(item.library_name, []).append(item)
 
             for lib_name, lib_items in by_library.items():
@@ -398,10 +417,10 @@ def serve(
                 )
             worker.notify_new_work()
 
-        fastapi_app = create_app(config, on_new_rating_key)
+        fastapi_app = _cli_attr("create_app")(config, on_new_rating_key)
         worker.start()
         worker_started = True
-        uvicorn.run(fastapi_app, host=bind_host, port=bind_port)
+        _cli_attr("uvicorn").run(fastapi_app, host=bind_host, port=bind_port)
     finally:
         if worker is not None and worker_started:
             worker.stop()
@@ -607,11 +626,11 @@ def scan(
     os_client: OpenSubtitlesClient | None = None
     try:
         store.init_schema()
-        transcriber = Transcriber(config)
-        postprocessor = OllamaPostProcessor(config)
+        transcriber = _cli_attr("Transcriber")(config)
+        postprocessor: OllamaPostProcessor = _cli_attr("OllamaPostProcessor")(config)
         if not dry_run and config.opensubtitles.enabled:
-            os_client = OpenSubtitlesClient(config)
-        scanner = LocalScanner(
+            os_client = _cli_attr("OpenSubtitlesClient")(config)
+        scanner: LocalScanner = _cli_attr("LocalScanner")(
             config,
             store,
             transcriber,
@@ -722,10 +741,11 @@ def translate(
             key=lambda p: str(p).lower(),
         )
 
+    count_non_latin_fn = _cli_attr("count_non_latin_chars")
     matched: list[tuple[Path, int]] = []
     for srt_file in candidates:
         raw_text = srt_file.read_text(encoding="utf-8-sig", errors="replace")
-        non_latin_count = count_non_latin_chars(raw_text)
+        non_latin_count = count_non_latin_fn(raw_text)
         if only_non_latin and non_latin_count < 30:
             continue
         matched.append((srt_file, non_latin_count))
@@ -755,11 +775,15 @@ def translate(
             )
         }
     )
-    postprocessor = OllamaPostProcessor(translate_cfg)
+    postprocessor: OllamaPostProcessor = _cli_attr("OllamaPostProcessor")(translate_cfg)
+    parse_srt_fn = _cli_attr("parse_srt")
+    backup_file_fn = _cli_attr("backup_file")
+    render_srt_fn = _cli_attr("render_srt")
+    write_srt_atomic_fn = _cli_attr("write_srt_atomic")
 
     translated_files = 0
     for idx, (srt_file, _nl_count) in enumerate(matched, start=1):
-        cues = parse_srt(srt_file)
+        cues = parse_srt_fn(srt_file)
         if not cues:
             console.print(f"[{idx}/{len(matched)}] skipped empty: {srt_file.name}")
             continue
@@ -768,13 +792,13 @@ def translate(
             console.print(f"[{idx}/{len(matched)}] unchanged (fallback): {srt_file.name}")
             continue
         if config.subtitles.sync_backup_replaced:
-            backup_file(srt_file)
-        rendered = render_srt(
+            backup_file_fn(srt_file)
+        rendered = render_srt_fn(
             out_cues,
             max_chars=config.subtitles.max_line_chars,
             max_lines=config.subtitles.max_lines,
         )
-        write_srt_atomic(srt_file, rendered)
+        write_srt_atomic_fn(srt_file, rendered)
         translated_files += 1
         console.print(
             f"[{idx}/{len(matched)}] translated {len(cues)} -> {len(out_cues)} cues: "
@@ -822,8 +846,8 @@ def analyze(
     os_client: OpenSubtitlesClient | None = None
     try:
         store.init_schema()
-        os_client = OpenSubtitlesClient(config)
-        upgrader = SubtitleUpgrader(config, store, os_client)
+        os_client = _cli_attr("OpenSubtitlesClient")(config)
+        upgrader: SubtitleUpgrader = _cli_attr("SubtitleUpgrader")(config, store, os_client)
         counts = upgrader.analyze_library(root_dir, asr_since=asr_since, force=force)
         total_analyzed = sum(counts.values())
         console.print(f"Analyzed {total_analyzed} job(s) under {root_dir}.")
@@ -908,8 +932,8 @@ def upgrade(
     os_client: OpenSubtitlesClient | None = None
     try:
         store.init_schema()
-        os_client = OpenSubtitlesClient(config)
-        upgrader = SubtitleUpgrader(config, store, os_client)
+        os_client = _cli_attr("OpenSubtitlesClient")(config)
+        upgrader: SubtitleUpgrader = _cli_attr("SubtitleUpgrader")(config, store, os_client)
 
         def _on_progress(idx: int, total: int, outcome: UpgradeOutcome) -> None:
             console.print(
@@ -943,6 +967,17 @@ def upgrade(
         if os_client is not None:
             os_client.close()
         store.close()
+
+
+def __getattr__(name: str) -> Any:
+    spec = _LAZY_IMPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr_name = spec
+    mod = importlib.import_module(mod_name)
+    val = mod if attr_name is None else getattr(mod, attr_name)
+    globals()[name] = val
+    return val
 
 
 __all__ = ["app", "parse_since"]

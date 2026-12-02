@@ -837,3 +837,49 @@ def test_reset_existing_to_pending_clears_analysis_and_provider_fields(
             assert reset_job.provider_status is None
             assert reset_job.duration_sec is None
             assert reset_job.audio_language is None
+
+
+def test_enqueue_many_and_update_analyses_batch(
+    tmp_path: Path,
+    make_media_item: Callable[..., MediaItem],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    ticks = itertools.count(9000, 50)
+    monkeypatch.setattr("plexsub.db._now_ts", lambda: next(ticks))
+
+    with JobStore(tmp_path / "plexsub.db") as store:
+        assert store.enqueue_many([]) == {"enqueued": 0, "upgraded": 0, "unchanged": 0}
+        assert store.update_analyses_batch([]) == 0
+
+        item1 = make_media_item(rating_key="b1", file_size=100)
+        item2 = make_media_item(rating_key="b2", file_size=200)
+        assert store.enqueue_many([item1, item2, item1]) == {
+            "enqueued": 2,
+            "upgraded": 0,
+            "unchanged": 1,
+        }
+
+        store.claim_next_pending()
+        store.mark_done("b1", "/movies/b1.en.srt")
+        orig_b1 = store.get_job("b1")
+        assert orig_b1 is not None
+
+        applied = store.update_analyses_batch(
+            [
+                ("b1", "asr", 0.7, "word_loop"),
+                ("b2", "human_existing", 0.0, "clean"),
+            ]
+        )
+        assert applied == 2
+        updated_b1 = store.get_job("b1")
+        assert updated_b1 is not None
+        assert updated_b1.updated_at == orig_b1.updated_at
+        assert updated_b1.sub_source == "asr"
+        assert updated_b1.asr_risk_score == pytest.approx(0.7)
+
+        upgraded_b1 = make_media_item(rating_key="b1", file_size=999)
+        assert store.enqueue_many([upgraded_b1, item2]) == {
+            "enqueued": 0,
+            "upgraded": 1,
+            "unchanged": 1,
+        }

@@ -5,7 +5,7 @@ from __future__ import annotations
 import sqlite3
 import threading
 import time
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from pathlib import Path
 from types import TracebackType
@@ -278,77 +278,100 @@ class JobStore:
             ),
         )
 
+    def _enqueue_one(
+        self,
+        conn: sqlite3.Connection,
+        item: MediaItem,
+        *,
+        force: bool,
+        now: int,
+    ) -> str:
+        file_path_str = str(item.local_file_path)
+        existing = conn.execute(
+            """
+            SELECT status, file_path, file_size, file_mtime
+            FROM jobs
+            WHERE rating_key = ?
+            """,
+            (item.rating_key,),
+        ).fetchone()
+
+        if existing is None:
+            conn.execute(
+                """
+                INSERT INTO jobs (
+                    rating_key,
+                    library_name,
+                    media_type,
+                    title,
+                    file_path,
+                    file_size,
+                    file_mtime,
+                    added_at,
+                    status,
+                    skip_reason,
+                    srt_path,
+                    attempts,
+                    last_error,
+                    updated_at
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, NULL, ?)
+                """,
+                (
+                    item.rating_key,
+                    item.library_name,
+                    item.media_type,
+                    item.title,
+                    file_path_str,
+                    item.file_size,
+                    item.file_mtime,
+                    item.added_at,
+                    JobStatus.PENDING.value,
+                    now,
+                ),
+            )
+            return "enqueued"
+
+        if force:
+            self._reset_existing_to_pending(conn, item, now)
+            return "enqueued"
+
+        existing_status = str(existing["status"])
+        if existing_status in (JobStatus.PENDING.value, JobStatus.PROCESSING.value):
+            return "unchanged"
+
+        if existing_status in (JobStatus.DONE.value, JobStatus.SKIPPED.value):
+            existing_sig = (
+                str(existing["file_path"]),
+                int(existing["file_size"]),
+                int(existing["file_mtime"]),
+            )
+            incoming_sig = (file_path_str, item.file_size, item.file_mtime)
+            if existing_sig != incoming_sig:
+                self._reset_existing_to_pending(conn, item, now)
+                return "upgraded"
+
+        return "unchanged"
+
     def enqueue(self, item: MediaItem, force: bool = False) -> str:
         """Insert or upgrade a media item job; returns enqueued, upgraded, or unchanged."""
         now = _now_ts()
-        file_path_str = str(item.local_file_path)
-
         with self._transaction(immediate=True) as conn:
-            existing = conn.execute(
-                """
-                SELECT status, file_path, file_size, file_mtime
-                FROM jobs
-                WHERE rating_key = ?
-                """,
-                (item.rating_key,),
-            ).fetchone()
+            return self._enqueue_one(conn, item, force=force, now=now)
 
-            if existing is None:
-                conn.execute(
-                    """
-                    INSERT INTO jobs (
-                        rating_key,
-                        library_name,
-                        media_type,
-                        title,
-                        file_path,
-                        file_size,
-                        file_mtime,
-                        added_at,
-                        status,
-                        skip_reason,
-                        srt_path,
-                        attempts,
-                        last_error,
-                        updated_at
-                    )
-                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, 0, NULL, ?)
-                    """,
-                    (
-                        item.rating_key,
-                        item.library_name,
-                        item.media_type,
-                        item.title,
-                        file_path_str,
-                        item.file_size,
-                        item.file_mtime,
-                        item.added_at,
-                        JobStatus.PENDING.value,
-                        now,
-                    ),
-                )
-                return "enqueued"
+    def enqueue_many(self, items: Iterable[MediaItem], force: bool = False) -> dict[str, int]:
+        """Batch-enqueue media items in a single transaction; returns status counts."""
+        outcomes: dict[str, int] = {"enqueued": 0, "upgraded": 0, "unchanged": 0}
+        item_list = list(items)
+        if not item_list:
+            return outcomes
 
-            if force:
-                self._reset_existing_to_pending(conn, item, now)
-                return "enqueued"
-
-            existing_status = str(existing["status"])
-            if existing_status in (JobStatus.PENDING.value, JobStatus.PROCESSING.value):
-                return "unchanged"
-
-            if existing_status in (JobStatus.DONE.value, JobStatus.SKIPPED.value):
-                existing_sig = (
-                    str(existing["file_path"]),
-                    int(existing["file_size"]),
-                    int(existing["file_mtime"]),
-                )
-                incoming_sig = (file_path_str, item.file_size, item.file_mtime)
-                if existing_sig != incoming_sig:
-                    self._reset_existing_to_pending(conn, item, now)
-                    return "upgraded"
-
-            return "unchanged"
+        now = _now_ts()
+        with self._transaction(immediate=True) as conn:
+            for item in item_list:
+                result = self._enqueue_one(conn, item, force=force, now=now)
+                outcomes[result] = outcomes.get(result, 0) + 1
+        return outcomes
 
     def claim_next_pending(self) -> JobRecord | None:
         """Atomically claim the newest pending job by added_at DESC."""
@@ -536,23 +559,58 @@ class JobStore:
             ).fetchone()
             return _row_to_job(row) if row is not None else None
 
+    @staticmethod
+    def _apply_field_updates(
+        conn: sqlite3.Connection,
+        rating_key: str,
+        fields: Mapping[str, str | float | int | None],
+    ) -> bool:
+        """Apply non-None column updates on ``conn`` without altering updated_at."""
+        non_null = [(col, val) for col, val in fields.items() if val is not None]
+        if not non_null:
+            return False
+        assignments = ", ".join(f"{col} = ?" for col, _ in non_null)
+        params: list[str | float | int] = [val for _, val in non_null]
+        params.append(rating_key)
+        conn.execute(
+            f"UPDATE jobs SET {assignments} WHERE rating_key = ?",
+            params,
+        )
+        return True
+
     def _update_fields(
         self,
         rating_key: str,
         fields: Mapping[str, str | float | int | None],
     ) -> None:
         """Update non-None columns on a job row without modifying updated_at."""
-        non_null = [(col, val) for col, val in fields.items() if val is not None]
+        non_null = {col: val for col, val in fields.items() if val is not None}
         if not non_null:
             return
-        assignments = ", ".join(f"{col} = ?" for col, _ in non_null)
-        params: list[str | float | int] = [val for _, val in non_null]
-        params.append(rating_key)
         with self._transaction(immediate=True) as conn:
-            conn.execute(
-                f"UPDATE jobs SET {assignments} WHERE rating_key = ?",
-                params,
-            )
+            self._apply_field_updates(conn, rating_key, non_null)
+
+    def update_analyses_batch(
+        self,
+        updates: Sequence[tuple[str, str | None, float | None, str | None]],
+    ) -> int:
+        """Batch-update analysis fields across multiple jobs in a single transaction."""
+        if not updates:
+            return 0
+        applied = 0
+        with self._transaction(immediate=True) as conn:
+            for rating_key, sub_source, asr_risk_score, asr_risk_reason in updates:
+                if self._apply_field_updates(
+                    conn,
+                    rating_key,
+                    {
+                        "sub_source": sub_source,
+                        "asr_risk_score": asr_risk_score,
+                        "asr_risk_reason": asr_risk_reason,
+                    },
+                ):
+                    applied += 1
+        return applied
 
     def update_analysis(
         self,

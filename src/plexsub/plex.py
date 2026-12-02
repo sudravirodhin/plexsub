@@ -3,15 +3,17 @@
 from __future__ import annotations
 
 import logging
+import os
 import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from plexapi.server import PlexServer
-
 from plexsub.config import Config
 from plexsub.models import MediaItem
+
+# Lazily populated in PlexClient.server to avoid importing plexapi on lightweight CLI runs.
+PlexServer: Any = None
 
 logger = logging.getLogger(__name__)
 
@@ -331,7 +333,12 @@ class PlexClient:
     def server(self) -> Any:
         """Return the active PlexServer instance, connecting lazily on first use."""
         if self._server is None:
-            self._server = PlexServer(  # type: ignore[no-untyped-call]
+            global PlexServer
+            if PlexServer is None:
+                from plexapi.server import PlexServer as _PlexServer
+
+                PlexServer = _PlexServer
+            self._server = PlexServer(
                 self._config.plex.url, self._config.plex.token
             )
         return self._server
@@ -439,16 +446,26 @@ class PlexClient:
 
         parent = media_path.parent
         target_canon = normalize_language(lang)
-        if not target_canon or not parent.is_dir():
+        if not target_canon:
             return None
 
         stem_prefix = f"{media_path.stem}."
         stem_prefix_lower = stem_prefix.lower()
-        for entry in sorted(parent.iterdir(), key=lambda p: p.name.lower()):
-            if not entry.is_file() or entry.suffix.lower() != ".srt":
-                continue
-            if not entry.name.lower().startswith(stem_prefix_lower):
-                continue
+        try:
+            with os.scandir(parent) as entries:
+                srt_entries = [
+                    entry
+                    for entry in entries
+                    if entry.is_file()
+                    and len(entry.name) > 4
+                    and entry.name.lower().endswith(".srt")
+                    and entry.name.lower().startswith(stem_prefix_lower)
+                ]
+        except OSError:
+            return None
+
+        srt_entries.sort(key=lambda e: e.name.lower())
+        for entry in srt_entries:
             remainder = entry.name[len(stem_prefix) : -4]
             if not remainder:
                 continue
@@ -460,7 +477,7 @@ class PlexClient:
             ):
                 continue
             if normalize_language(tokens[0]) == target_canon:
-                return entry
+                return Path(entry.path)
         return None
 
     def iter_library_items(
