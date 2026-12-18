@@ -15,7 +15,7 @@ from plexsub.config import Config
 from plexsub.db import JobStore
 from plexsub.models import JobStatus, MediaItem, SubtitleCue
 from plexsub.plex import PlexClient
-from plexsub.postprocess import OllamaPostProcessor
+from plexsub.postprocess import OllamaPostProcessor, OllamaTranslationError
 from plexsub.transcribe import Transcriber
 from plexsub.worker import SubtitleWorker
 
@@ -43,9 +43,10 @@ def _make_mocks(
     transcriber = MagicMock(spec=Transcriber)
     transcriber.transcribe.return_value = cues if cues is not None else []
     transcriber.maybe_unload_idle.return_value = False
+    transcriber.last_detected_language = None
 
     postprocessor = MagicMock(spec=OllamaPostProcessor)
-    postprocessor.process.side_effect = lambda items: items
+    postprocessor.process.side_effect = lambda items, **_kwargs: items
     return plex, transcriber, postprocessor
 
 
@@ -111,7 +112,11 @@ def test_drain_once_happy_path_writes_srt_and_refreshes_plex(
         sample_media_item.local_file_path,
         audio_stream_index=2,
     )
-    postprocessor.process.assert_called_once_with(sample_cues)
+    postprocessor.process.assert_called_once_with(
+        sample_cues,
+        source_language=None,
+        fail_on_translate_error=True,
+    )
     plex.refresh_item.assert_called_once_with("101")
 
     expected_srt = sample_media_item.local_file_path.with_name("Example.en.srt")
@@ -641,3 +646,37 @@ def test_zero_idle_unload_and_worker_restart(
         worker.stop(timeout=2.0)
 
     assert transcriber.unload.call_count == 2
+
+
+def test_worker_translation_error_fails_without_writing_srt(
+    sample_config: Config,
+    job_store: JobStore,
+    sample_media_item: MediaItem,
+    sample_cues: list[SubtitleCue],
+) -> None:
+    """Strict Ollama translation error marks the job failed without writing an SRT."""
+    plex, transcriber, postprocessor = _make_mocks(
+        cues=sample_cues,
+        resolved_items=[sample_media_item],
+    )
+    transcriber.last_detected_language = "ja"
+    postprocessor.process.side_effect = OllamaTranslationError("refusing untranslated")
+
+    job_store.enqueue(sample_media_item)
+    worker = SubtitleWorker(sample_config, job_store, plex, transcriber, postprocessor)
+
+    counts = worker.drain_once()
+
+    assert counts == {"done": 0, "skipped": 0, "failed": 1}
+    postprocessor.process.assert_called_once_with(
+        sample_cues,
+        source_language="ja",
+        fail_on_translate_error=True,
+    )
+    expected_srt = sample_media_item.local_file_path.with_name("Example.en.srt")
+    assert not expected_srt.exists()
+    assert not expected_srt.with_name(f"{expected_srt.name}.tmp").exists()
+    job = job_store.get_job(sample_media_item.rating_key)
+    assert job is not None
+    assert job.status == JobStatus.FAILED
+    assert job.last_error == "refusing untranslated"

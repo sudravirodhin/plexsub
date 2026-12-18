@@ -857,7 +857,17 @@ class LocalScanner:
             task=task,
             language_override=lang_override,
         )
-        cues = self._postprocessor.process(cues)
+        raw_detected = getattr(self._transcriber, "last_detected_language", None)
+        detected_lang = (
+            raw_detected.strip()
+            if isinstance(raw_detected, str) and raw_detected.strip()
+            else None
+        )
+        cues = self._postprocessor.process(
+            cues,
+            source_language=probe.audio_language or detected_lang,
+            fail_on_translate_error=True,
+        )
         content = render_srt(
             cues,
             max_chars=self._config.subtitles.max_line_chars,

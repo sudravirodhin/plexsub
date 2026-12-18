@@ -17,6 +17,7 @@ import tempfile
 import textwrap
 import time
 import wave
+from collections import Counter
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -28,6 +29,7 @@ import numpy.typing as npt
 
 from plexsub.config import Config
 from plexsub.models import SubtitleCue
+from plexsub.plex import normalize_language
 
 logger = logging.getLogger(__name__)
 
@@ -502,6 +504,12 @@ class Transcriber:
         self._wcpp_client: httpx.Client | None = None
         self._wcpp_atexit_registered = False
         self._media_cache: _MediaAudioCache | None = None
+        self._last_detected_language: str | None = None
+
+    @property
+    def last_detected_language(self) -> str | None:
+        """Return the normalized language detected during the most recent transcribe() call."""
+        return self._last_detected_language
 
     def begin_media_cache(self, media_path: Path) -> None:
         """Enable transient PCM and Silero VAD caching scoped to ``media_path``."""
@@ -621,6 +629,7 @@ class Transcriber:
         self._stop_whisper_server()
         self._model = None
         self._last_used_at = None
+        self._last_detected_language = None
         gc.collect()
         _clear_cuda_cache()
 
@@ -662,6 +671,9 @@ class Transcriber:
 
         try:
             segments, _info = model.transcribe(pcm, **fw_kwargs)
+            raw_lang = getattr(_info, "language", None)
+            if isinstance(raw_lang, str) and raw_lang.strip():
+                self._last_detected_language = normalize_language(raw_lang) or None
             cues: list[SubtitleCue] = []
             for segment in segments:
                 text = str(segment.text).strip()
@@ -800,6 +812,7 @@ class Transcriber:
             windows = [(0, int(pcm.size))]
 
         cues: list[SubtitleCue] = []
+        lang_counts: Counter[str] = Counter()
         try:
             for start_sample, end_sample in windows:
                 wav_bytes = _pcm_to_wav_bytes(pcm[start_sample:end_sample])
@@ -817,9 +830,16 @@ class Transcriber:
                 )
                 resp.raise_for_status()
                 payload = resp.json()
+                raw_segments = payload.get("segments", [])
+                segments = raw_segments if isinstance(raw_segments, list) else []
+                raw_lang = payload.get("language")
+                if isinstance(raw_lang, str) and raw_lang.strip():
+                    canon_lang = normalize_language(raw_lang)
+                    if canon_lang:
+                        lang_counts[canon_lang] += max(1, len(segments))
                 win_start = start_sample / _TARGET_SAMPLE_RATE
                 win_end = end_sample / _TARGET_SAMPLE_RATE
-                for seg in payload.get("segments", []):
+                for seg in segments:
                     if not isinstance(seg, dict):
                         continue
                     text = str(seg.get("text", "")).strip()
@@ -838,6 +858,8 @@ class Transcriber:
                             text=text,
                         )
                     )
+            if lang_counts:
+                self._last_detected_language = lang_counts.most_common(1)[0][0]
             return cues
         finally:
             self._last_used_at = time.monotonic()
@@ -934,6 +956,11 @@ class Transcriber:
                 raise RuntimeError(f"whisper-cli did not produce expected JSON file: {json_path}")
 
             data = json.loads(json_path.read_text(encoding="utf-8"))
+            result_meta = data.get("result")
+            if isinstance(result_meta, dict):
+                raw_lang = result_meta.get("language")
+                if isinstance(raw_lang, str) and raw_lang.strip():
+                    self._last_detected_language = normalize_language(raw_lang) or None
             entries = data.get("transcription", [])
             cues: list[SubtitleCue] = []
             for entry in entries:
@@ -967,6 +994,7 @@ class Transcriber:
         language_override: str | None = None,
     ) -> list[SubtitleCue]:
         """Decode ``audio_stream_index`` from ``media_path`` and transcribe it to cues."""
+        self._last_detected_language = None
         pcm = self.get_or_decode_pcm(media_path, audio_stream_index=audio_stream_index)
         if pcm.size == 0:
             return []

@@ -1478,3 +1478,53 @@ def test_subtitle_upgrader_analyze_skips_unchanged_rows_and_preserves_updated_at
         assert batch_spy.call_count == 1
     finally:
         store.close()
+
+
+def test_local_scanner_passes_detected_lang_and_fails_closed_on_translate_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from plexsub.models import JobStatus
+    from plexsub.postprocess import OllamaTranslationError
+
+    media_root = tmp_path / "Anime"
+    media_root.mkdir()
+    ep = media_root / "ForeignFilm.mkv"
+    ep.write_bytes(b"video-bytes")
+
+    monkeypatch.setattr(
+        local_mod,
+        "probe_media_streams",
+        lambda *_a, **_kw: MediaProbe(1440.0, 0, None, None, None, False),
+    )
+    transcriber = MagicMock()
+    raw_cues = [SubtitleCue(1, 1.0, 3.0, "こんにちは")]
+    transcriber.transcribe.return_value = raw_cues
+    transcriber.last_detected_language = "ja"
+
+    postprocessor = MagicMock(spec=OllamaPostProcessor)
+    postprocessor.process.side_effect = OllamaTranslationError("Ollama unreachable")
+
+    cfg = Config(
+        subtitles=SubtitlesConfig(language="en"),
+        storage=StorageConfig(db_path=tmp_path / "plexsub.db"),
+    )
+    store = JobStore(cfg.storage.db_path)
+    store.init_schema()
+    try:
+        scanner = LocalScanner(cfg, store, transcriber, postprocessor)
+        outcomes = scanner.scan(media_root, run_asr=True)
+        assert len(outcomes) == 1
+        assert outcomes[0].action == "failed"
+        assert "Ollama unreachable" in outcomes[0].detail
+        assert not (media_root / "ForeignFilm.en.srt").exists()
+        postprocessor.process.assert_called_once_with(
+            raw_cues,
+            source_language="ja",
+            fail_on_translate_error=True,
+        )
+        job = store.get_job(local_mod._local_rating_key(ep))
+        assert job is not None
+        assert job.status == JobStatus.FAILED
+        assert job.last_error == "Ollama unreachable"
+    finally:
+        store.close()

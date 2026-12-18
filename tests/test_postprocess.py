@@ -11,13 +11,13 @@ import pytest
 
 from plexsub.config import Config, OllamaConfig
 from plexsub.models import SubtitleCue
-from plexsub.postprocess import OllamaPostProcessor
+from plexsub.postprocess import OllamaPostProcessor, OllamaTranslationError
 
 
 def _enabled_config(
     sample_config: Config,
     *,
-    mode: Literal["cleanup", "translate"] = "cleanup",
+    mode: Literal["cleanup", "translate", "auto"] = "cleanup",
     target_language: str = "en",
     batch_cues: int = 40,
     url: str = "http://127.0.0.1:11434/",
@@ -361,3 +361,198 @@ def test_batch_bisection_isolates_single_bad_cue(
     assert batch_inputs == [[1, 2, 3, 4], [1, 2], [3, 4], [3], [4]]
     assert [cue.text for cue in result] == ["clean 1", "clean 2", "raw 3", "clean 4"]
     assert "falling back to raw cues" in caplog.text
+
+
+def test_auto_mode_cleanup_for_english_and_fail_open_on_http_error(
+    sample_config: Config,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    long_english = (
+        "This English sentence runs slightly over eighty-four characters so cleanup mode "
+        "should keep it in one cue without splitting."
+    )
+    cues = [SubtitleCue(index=1, start_sec=0.0, end_sec=8.0, text=long_english)]
+    prompts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        prompts.append(body["messages"][0]["content"])
+        return _chat_response({"cues": [{"id": 1, "text": long_english}]})
+
+    cfg = _enabled_config(sample_config, mode="auto", target_language="en")
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        for src_lang in ("en", None):
+            out = OllamaPostProcessor(cfg, client=client).process(
+                cues,
+                source_language=src_lang,
+                fail_on_translate_error=True,
+            )
+            assert len(out) == 1
+            assert out[0].text == long_english
+
+    assert all("Clean up punctuation" in prompt for prompt in prompts)
+
+    # HTTP failures in auto-cleanup remain fail-open even when fail_on_translate_error=True.
+    caplog.set_level(logging.WARNING)
+    with httpx.Client(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(503, text="down"))
+    ) as client:
+        fallback_out = OllamaPostProcessor(cfg, client=client).process(
+            cues,
+            source_language="en",
+            fail_on_translate_error=True,
+        )
+    assert fallback_out == cues
+    assert "falling back to raw cues" in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("source_language", "cue_text"),
+    [
+        ("es", "Hola mundo, cómo estás hoy por la mañana."),
+        ("ja", "こんにちは世界"),
+        (None, "おはようございます。時間通りに間に合ってよかったです。"),
+        ("en", "おはようございます。時間通りに間に合ってよかったです。"),
+    ],
+)
+def test_auto_mode_translates_foreign_or_non_latin_cues(
+    sample_config: Config,
+    source_language: str | None,
+    cue_text: str,
+) -> None:
+    cues = [SubtitleCue(index=1, start_sec=0.0, end_sec=8.0, text=cue_text)]
+    prompts: list[str] = []
+    long_translation = (
+        "Good morning everyone, I am glad that we arrived right on time "
+        "before the express train left the station."
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        prompts.append(body["messages"][0]["content"])
+        return _chat_response({"cues": [{"id": 1, "text": long_translation}]})
+
+    cfg = _enabled_config(sample_config, mode="auto", target_language="en")
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        out = OllamaPostProcessor(cfg, client=client).process(
+            cues,
+            source_language=source_language,
+            fail_on_translate_error=True,
+        )
+
+    assert "Translate every subtitle cue's text into en." in prompts[0]
+    assert len(out) >= 2
+    for cue in out:
+        assert len(cue.text.splitlines()) <= 2
+        assert all(len(line) <= 42 for line in cue.text.splitlines())
+
+
+def test_auto_mode_does_not_trigger_translate_on_brief_foreign_phrase_or_und(
+    sample_config: Config,
+) -> None:
+    cues = [
+        SubtitleCue(
+            index=1,
+            start_sec=0.0,
+            end_sec=2.0,
+            text="We walked into the Tokyo café and ordered coffee.",
+        ),
+        SubtitleCue(
+            index=2,
+            start_sec=2.5,
+            end_sec=4.5,
+            text="The waiter smiled and said ありがとう before walking away.",
+        ),
+        SubtitleCue(
+            index=3,
+            start_sec=5.0,
+            end_sec=7.0,
+            text="Then we sat down near the window to wait.",
+        ),
+    ]
+    prompts: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        prompts.append(body["messages"][0]["content"])
+        items = json.loads(body["messages"][1]["content"])
+        return _chat_response(
+            {"cues": [{"id": item["id"], "text": item["text"]} for item in items]}
+        )
+
+    cfg = _enabled_config(sample_config, mode="auto", target_language="en")
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        OllamaPostProcessor(cfg, client=client).process(cues, source_language="und")
+
+    assert "Clean up punctuation" in prompts[0]
+
+
+def test_strict_translate_raises_on_http_and_total_validation_failure_but_recovers_bisection(
+    sample_config: Config,
+) -> None:
+    foreign_cues = [
+        SubtitleCue(index=i, start_sec=float(i), end_sec=float(i) + 0.8, text=f"Hola {i}")
+        for i in range(1, 5)
+    ]
+
+    # 1. Explicit translate mode + HTTP error -> OllamaTranslationError
+    explicit_cfg = _enabled_config(sample_config, mode="translate", target_language="en")
+    with httpx.Client(
+        transport=httpx.MockTransport(lambda _req: httpx.Response(503, text="down"))
+    ) as client:
+        with pytest.raises(OllamaTranslationError, match="request failed"):
+            OllamaPostProcessor(explicit_cfg, client=client).process(
+                foreign_cues,
+                fail_on_translate_error=True,
+            )
+
+    # 2. Auto mode resolved to translate + timeout -> OllamaTranslationError
+    auto_cfg = _enabled_config(
+        sample_config, mode="auto", target_language="en", batch_cues=4
+    )
+    with httpx.Client(
+        transport=httpx.MockTransport(
+            lambda req: (_ for _ in ()).throw(httpx.ReadTimeout("timeout", request=req))
+        )
+    ) as client:
+        with pytest.raises(OllamaTranslationError, match="request failed"):
+            OllamaPostProcessor(auto_cfg, client=client).process(
+                foreign_cues,
+                source_language="es",
+                fail_on_translate_error=True,
+            )
+
+    # 3. All cues invalid JSON/empty -> OllamaTranslationError
+    with httpx.Client(
+        transport=httpx.MockTransport(lambda _req: _chat_response("not-json"))
+    ) as client:
+        with pytest.raises(OllamaTranslationError, match="all cues"):
+            OllamaPostProcessor(auto_cfg, client=client).process(
+                foreign_cues,
+                source_language="es",
+                fail_on_translate_error=True,
+            )
+
+    # 4. Partial count mismatch triggers bisection and still succeeds when cues recover
+    seen_batches: list[list[int]] = []
+
+    def mismatch_handler(request: httpx.Request) -> httpx.Response:
+        body = json.loads(request.content.decode("utf-8"))
+        items = json.loads(body["messages"][1]["content"])
+        ids = [item["id"] for item in items]
+        seen_batches.append(ids)
+        if len(ids) == 4:
+            return _chat_response(
+                {"cues": [{"id": idx, "text": f"Hello {idx}"} for idx in ids[:3]]}
+            )
+        return _chat_response({"cues": [{"id": idx, "text": f"Hello {idx}"} for idx in ids]})
+
+    with httpx.Client(transport=httpx.MockTransport(mismatch_handler)) as client:
+        recovered = OllamaPostProcessor(auto_cfg, client=client).process(
+            foreign_cues,
+            source_language="es",
+            fail_on_translate_error=True,
+        )
+
+    assert seen_batches == [[1, 2, 3, 4], [1, 2], [3, 4]]
+    assert [cue.text for cue in recovered] == ["Hello 1", "Hello 2", "Hello 3", "Hello 4"]

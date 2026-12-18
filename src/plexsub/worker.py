@@ -169,7 +169,17 @@ class SubtitleWorker:
                 return "skipped"
 
             cues = self._transcriber.transcribe(local_path, audio_stream_index=audio_stream_index)
-            processed_cues = self._postprocessor.process(cues)
+            raw_detected = getattr(self._transcriber, "last_detected_language", None)
+            detected_lang = (
+                raw_detected.strip()
+                if isinstance(raw_detected, str) and raw_detected.strip()
+                else None
+            )
+            processed_cues = self._postprocessor.process(
+                cues,
+                source_language=detected_lang,
+                fail_on_translate_error=True,
+            )
             srt_content = render_srt(
                 processed_cues,
                 max_chars=self._config.subtitles.max_line_chars,

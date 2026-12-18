@@ -8,7 +8,7 @@ Local Python 3.11+ CLI, Plex Pass webhook daemon, and OpenSubtitles + `alass` in
 - **Local Directory Scanner (`scan`)**: Discovers media files recursively, extracts embedded text subtitle tracks, verifies existing sidecar sync via windowed ASR spot-checks, promotes `./Subs/` SRTs, tries OpenSubtitles first when enabled, and falls back to local ASR.
 - **Quota-Bounded OpenSubtitles + `alass` Upgrader (`analyze`, `upgrade`)**: Scores existing ASR subtitles for risk heuristics, enforces daily quota reserves + miss cooldowns, aligns candidate SRTs against local reference cues with `alass`, and verifies timing before swapping sidecars (creating `.asr.bak` backups).
 - **Dual ASR Backends (`faster-whisper` & `whisper.cpp`)**: Supports CTranslate2 CUDA/CPU (`faster-whisper`) or Vulkan/CLI `whisper.cpp` paired with Python Silero VAD segmentation and lazy model idle unloading.
-- **Optional Ollama Post-Processing (`translate`, pipeline cleanup)**: Cleans or translates cues into target-language UTF-8 `.srt` files (`<= 2 lines x 42 chars`), automatically bisecting batches on malformed JSON/count responses and splitting overflow cues.
+- **Optional Ollama Post-Processing (`translate`, pipeline `cleanup`/`auto`)**: Cleans target-language cues or automatically translates non-target/non-Latin cues into target-language UTF-8 `.srt` files (`<= 2 lines x 42 chars`), automatically bisecting batches on malformed JSON/count responses, splitting overflow cues, and failing closed when inline ASR translation cannot complete.
 - **Resumable SQLite WAL Store**: Tracks per-item job status, cached stream metadata (`duration_sec`, `audio_language`), analysis scores, and OpenSubtitles outcomes atomically.
 
 ## Requirements

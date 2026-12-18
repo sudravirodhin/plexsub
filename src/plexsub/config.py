@@ -60,7 +60,7 @@ class OllamaConfig(BaseModel):
     enabled: bool = False
     url: str = "http://127.0.0.1:11434"
     model: str = "qwen2.5:14b"
-    mode: Literal["cleanup", "translate"] = "cleanup"
+    mode: Literal["cleanup", "translate", "auto"] = "cleanup"
     target_language: str = "en"
     batch_cues: int = Field(default=40, ge=1)
     timeout_sec: float = Field(default=120.0, gt=0.0)

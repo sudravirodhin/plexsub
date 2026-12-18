@@ -171,7 +171,7 @@ whisper_cpp_vad_model = ""
 enabled = false
 url = "http://127.0.0.1:11434"
 model = "qwen2.5:14b"
-mode = "cleanup"              # "cleanup" | "translate"
+mode = "cleanup"              # "cleanup" | "translate" | "auto"
 target_language = "en"
 batch_cues = 40
 timeout_sec = 120.0
@@ -308,12 +308,13 @@ Class `Transcriber(config: Config)`:
 
 ### 6.3 Ollama Post-Processor (`src/plexsub/postprocess.py`)
 Class `OllamaPostProcessor(config: Config)`:
-- `process(cues: list[SubtitleCue]) -> list[SubtitleCue]`:
+- `process(cues: list[SubtitleCue], *, source_language: str | None = None, fail_on_translate_error: bool = False) -> list[SubtitleCue]`:
   - If `not config.ollama.enabled` or `not cues`: return `cues` unchanged.
+  - Resolves effective mode: `"cleanup"` or `"translate"` directly, or for `"auto"`, selects `"translate"` when `source_language` differs from `target_language` (excluding `"und"`) or when cues contain substantial non-Latin script for Latin targets, and otherwise `"cleanup"`.
   - Chunks cues into batches of `config.ollama.batch_cues`.
-  - Sends JSON payload `[{"id": cue.index, "text": cue.text}, ...]` to `{url}/api/chat` with `format: "json"` and `stream: false`.
+  - Sends JSON payload `[{"id": cue.index, "text": cue.text}, ...]` to `{url}/api/chat` with `format: "json"`, `stream: false`, `think`, and `options.temperature`.
   - Validates returned JSON contains the exact same set of integer `id`s with non-empty strings.
-  - Preserves original `start_sec`/`end_sec` strictly. On HTTP error, timeout, JSON parse error, or ID mismatch for a batch, logs a warning and falls back to the raw Whisper cues for that batch.
+  - Preserves original `start_sec`/`end_sec` strictly. Bisects batches on JSON/validation errors. When `fail_on_translate_error=True` and effective mode is `"translate"`, raises `OllamaTranslationError` on HTTP failures or if zero cues succeed (`LocalScanner` / `SubtitleWorker` fail the job without writing untranslated subtitles); otherwise logs warnings and falls back to raw cues per failed batch.
 
 ### 6.4 Webhook Server (`src/plexsub/webhook.py`)
 Function `create_app(config: Config, on_new_rating_key: Callable[[str, str], None]) -> FastAPI`:

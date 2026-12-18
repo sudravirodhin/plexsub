@@ -116,6 +116,21 @@ def test_load_ollama_think_and_temperature(tmp_path: Path) -> None:
     assert cfg.ollama.temperature == 0.5
 
 
+def test_load_ollama_auto_mode(tmp_path: Path) -> None:
+    cfg_file = tmp_path / "ollama_auto.toml"
+    cfg_file.write_text(
+        '[ollama]\n'
+        'enabled = true\n'
+        'model = "qwen4-35b-a3b:latest"\n'
+        'mode = "auto"\n',
+        encoding="utf-8",
+    )
+    cfg = Config.load(cfg_file)
+    assert cfg.ollama.enabled is True
+    assert cfg.ollama.model == "qwen4-35b-a3b:latest"
+    assert cfg.ollama.mode == "auto"
+
+
 def test_load_plex_token_fallback_and_precedence(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

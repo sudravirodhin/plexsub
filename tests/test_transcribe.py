@@ -762,3 +762,136 @@ def test_decode_audio_pcm_bytearray_multi_frame_and_window_clip(
     assert win_pcm.dtype == np.float32
     assert win_pcm.ndim == 1
     assert win_pcm.size == 1600
+
+
+def test_transcriber_last_detected_language_and_unload_reset(
+    sample_config: Config,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import httpx
+
+    stream0 = object()
+    monkeypatch.setattr(
+        transcribe_mod.av,
+        "open",
+        lambda _p: _FakeContainer(
+            audio_streams=[stream0],
+            frames_by_stream={stream0: [_make_stereo_audio_frame(40 * 48_000, 48_000)]},
+        ),
+    )
+
+    # 1. faster-whisper exposes info.language normalized via normalize_language()
+    class _LangWhisperModel:
+        def __init__(self, _model_name: str, **_kwargs: Any) -> None:
+            pass
+
+        def transcribe(self, _audio: Any, **_kwargs: Any) -> tuple[Any, SimpleNamespace]:
+            return iter([SimpleNamespace(start=0.5, end=2.0, text="こんにちは")]), SimpleNamespace(
+                language="jpn"
+            )
+
+    monkeypatch.setattr(transcribe_mod, "WhisperModel", _LangWhisperModel)
+    fw_transcriber = Transcriber(sample_config)
+    fw_transcriber.transcribe(tmp_path / "fw.mkv")
+    assert fw_transcriber.last_detected_language == "ja"
+    fw_transcriber.unload()
+    assert fw_transcriber.last_detected_language is None
+
+    # 2. whisper-server tallies majority language across VAD chunks weighted by segments
+    cli_bin = tmp_path / "whisper-cli.exe"
+    cli_bin.write_text("cli", encoding="utf-8")
+    srv_bin = tmp_path / "whisper-server.exe"
+    srv_bin.write_text("srv", encoding="utf-8")
+    model_path = tmp_path / "model.bin"
+    model_path.write_bytes(b"model")
+
+    srv_cfg = Config(
+        subtitles=SubtitlesConfig(language="en"),
+        asr=AsrConfig(
+            backend="whisper-cpp",
+            whisper_cpp_bin=str(cli_bin),
+            whisper_cpp_model=str(model_path),
+            vad_filter=True,
+        ),
+    )
+    monkeypatch.setattr(
+        transcribe_mod,
+        "_compute_speech_windows",
+        lambda _pcm, **_kw: [(0, 5 * 16_000), (10 * 16_000, 15 * 16_000)],
+    )
+    fake_proc = SimpleNamespace(
+        returncode=None,
+        poll=MagicMock(return_value=None),
+        terminate=MagicMock(),
+        wait=MagicMock(return_value=0),
+        kill=MagicMock(),
+    )
+    monkeypatch.setattr(transcribe_mod.subprocess, "Popen", lambda *_a, **_kw: fake_proc)
+
+    chunk_idx = 0
+
+    def _srv_handler(request: httpx.Request) -> httpx.Response:
+        nonlocal chunk_idx
+        if request.url.path == "/":
+            return httpx.Response(200, text="ok")
+        if request.url.path == "/inference":
+            chunk_idx += 1
+            if chunk_idx == 1:
+                return httpx.Response(
+                    200,
+                    json={
+                        "language": "en",
+                        "segments": [{"start": 0.1, "end": 1.0, "text": "Intro"}],
+                    },
+                )
+            return httpx.Response(
+                200,
+                json={
+                    "language": "ja",
+                    "segments": [
+                        {"start": 0.1, "end": 1.0, "text": "一つ"},
+                        {"start": 1.2, "end": 2.0, "text": "二つ"},
+                    ],
+                },
+            )
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(_srv_handler)
+    real_client_cls = httpx.Client
+    monkeypatch.setattr(
+        transcribe_mod.httpx,
+        "Client",
+        lambda **_kw: real_client_cls(transport=transport),
+    )
+
+    srv_transcriber = Transcriber(srv_cfg)
+    srv_transcriber.transcribe(tmp_path / "srv.mkv")
+    assert srv_transcriber.last_detected_language == "ja"
+    srv_transcriber.unload()
+    assert srv_transcriber.last_detected_language is None
+
+    # 3. whisper-cli JSON fallback reads result.language
+    srv_bin.unlink()
+
+    def _cli_run(cmd: list[str], **_kwargs: Any) -> SimpleNamespace:
+        out_json = Path(f"{cmd[cmd.index('-of') + 1]}.json")
+        out_json.write_text(
+            json.dumps(
+                {
+                    "result": {"language": "spa"},
+                    "transcription": [
+                        {"offsets": {"from": 100, "to": 1200}, "text": "Hola amigo."}
+                    ],
+                }
+            ),
+            encoding="utf-8",
+        )
+        return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+    monkeypatch.setattr(transcribe_mod.subprocess, "run", _cli_run)
+    cli_transcriber = Transcriber(srv_cfg)
+    cli_transcriber.transcribe(tmp_path / "cli.mkv")
+    assert cli_transcriber.last_detected_language == "es"
+    cli_transcriber.unload()
+    assert cli_transcriber.last_detected_language is None

@@ -5,12 +5,14 @@ from __future__ import annotations
 import contextlib
 import json
 import logging
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
 from plexsub.config import Config
 from plexsub.models import SubtitleCue
+from plexsub.plex import normalize_language
+from plexsub.sync import count_non_latin_chars
 from plexsub.transcribe import split_long_cues
 
 logger = logging.getLogger(__name__)
@@ -25,10 +27,92 @@ _KNOWN_LIST_KEYS = (
     "translations",
 )
 
+_NON_LATIN_LANG_CODES = frozenset(
+    {
+        "ar",
+        "bg",
+        "el",
+        "fa",
+        "he",
+        "hi",
+        "ja",
+        "ka",
+        "kk",
+        "km",
+        "kn",
+        "ko",
+        "lo",
+        "mk",
+        "ml",
+        "mn",
+        "mr",
+        "my",
+        "ne",
+        "pa",
+        "ru",
+        "si",
+        "sr",
+        "ta",
+        "te",
+        "th",
+        "uk",
+        "ur",
+        "yi",
+        "zh",
+    }
+)
 
-def _build_system_prompt(config: Config) -> str:
-    """Construct the system prompt for cleanup or translation mode."""
+
+class OllamaTranslationError(RuntimeError):
+    """Raised when strict Ollama translation fails and raw foreign cues cannot be written."""
+
+
+def _resolve_effective_mode(
+    config: Config,
+    cues: list[SubtitleCue],
+    source_language: str | None = None,
+) -> Literal["cleanup", "translate"]:
+    """Resolve whether to run cleanup or translate for the given cues."""
+    if config.ollama.mode == "cleanup":
+        return "cleanup"
     if config.ollama.mode == "translate":
+        return "translate"
+
+    target_canon = normalize_language(
+        config.ollama.target_language or config.subtitles.language
+    )
+    if source_language and source_language.strip():
+        source_canon = normalize_language(source_language)
+        if (
+            source_canon
+            and target_canon
+            and source_canon != target_canon
+            and source_canon != "und"
+        ):
+            return "translate"
+
+    if target_canon not in _NON_LATIN_LANG_CODES:
+        non_latin = sum(count_non_latin_chars(cue.text) for cue in cues)
+        alpha_chars = sum(1 for cue in cues for ch in cue.text if ch.isalpha())
+        if (non_latin >= 30 and (alpha_chars == 0 or (non_latin / alpha_chars) >= 0.15)) or (
+            non_latin >= 8 and alpha_chars > 0 and (non_latin / alpha_chars) >= 0.25
+        ):
+            return "translate"
+
+    return "cleanup"
+
+
+def _build_system_prompt(
+    config: Config,
+    mode: Literal["cleanup", "translate"] | None = None,
+) -> str:
+    """Construct the system prompt for cleanup or translation mode."""
+    effective_mode: Literal["cleanup", "translate"] = (
+        mode
+        if mode is not None
+        else ("translate" if config.ollama.mode == "translate" else "cleanup")
+    )
+    if effective_mode == "translate":
         max_chars = config.subtitles.max_line_chars
         max_lines = config.subtitles.max_lines
         budget = max_chars * max_lines
@@ -172,15 +256,32 @@ class OllamaPostProcessor:
         parsed_content = _extract_assistant_json(response.json())
         return _validate_batch_response(parsed_content, batch)
 
-    def process(self, cues: list[SubtitleCue]) -> list[SubtitleCue]:
-        """Post-process subtitle cues via Ollama, falling back per batch on error."""
+    def process(
+        self,
+        cues: list[SubtitleCue],
+        *,
+        source_language: str | None = None,
+        fail_on_translate_error: bool = False,
+    ) -> list[SubtitleCue]:
+        """Post-process subtitle cues via Ollama, failing closed on strict translation errors."""
         if not self._config.ollama.enabled or not cues:
             return cues
 
+        effective_mode = _resolve_effective_mode(self._config, cues, source_language)
+        if self._config.ollama.mode == "auto":
+            logger.info(
+                "Ollama auto mode selected '%s' for %d cue(s) (source_language=%s)",
+                effective_mode,
+                len(cues),
+                source_language or "unknown",
+            )
+
+        strict_translate = fail_on_translate_error and effective_mode == "translate"
         endpoint = f"{self._config.ollama.url.rstrip('/')}/api/chat"
-        system_prompt = _build_system_prompt(self._config)
+        system_prompt = _build_system_prompt(self._config, mode=effective_mode)
         batch_size = self._config.ollama.batch_cues
         results: list[SubtitleCue] = []
+        succeeded_cues = 0
 
         client_ctx: contextlib.AbstractContextManager[httpx.Client] = (
             contextlib.nullcontext(self._client)
@@ -190,12 +291,22 @@ class OllamaPostProcessor:
         with client_ctx as client:
             for offset in range(0, len(cues), batch_size):
                 batch = cues[offset : offset + batch_size]
-                results.extend(
-                    self._process_batch_with_fallback(
-                        client, endpoint, system_prompt, batch
-                    )
+                batch_out, batch_ok = self._process_batch_with_fallback(
+                    client,
+                    endpoint,
+                    system_prompt,
+                    batch,
+                    strict_http=strict_translate,
                 )
-        if self._config.ollama.mode == "translate":
+                results.extend(batch_out)
+                succeeded_cues += batch_ok
+
+        if strict_translate and succeeded_cues == 0:
+            raise OllamaTranslationError(
+                "Ollama translation failed for all cues; refusing to write untranslated subtitles"
+            )
+
+        if effective_mode == "translate":
             return split_long_cues(
                 results,
                 max_chars=self._config.subtitles.max_line_chars,
@@ -209,17 +320,24 @@ class OllamaPostProcessor:
         endpoint: str,
         system_prompt: str,
         batch: list[SubtitleCue],
-    ) -> list[SubtitleCue]:
+        *,
+        strict_http: bool = False,
+    ) -> tuple[list[SubtitleCue], int]:
         try:
-            return self._process_batch(client, endpoint, system_prompt, batch)
+            return self._process_batch(client, endpoint, system_prompt, batch), len(batch)
         except httpx.HTTPError as exc:
+            if strict_http:
+                raise OllamaTranslationError(
+                    f"Ollama translation request failed for batch starting at cue "
+                    f"{batch[0].index}: {exc}"
+                ) from exc
             logger.warning(
                 "Ollama post-processing failed for batch starting at cue %d; "
                 "falling back to raw cues: %s",
                 batch[0].index,
                 exc,
             )
-            return batch
+            return batch, 0
         except (json.JSONDecodeError, ValueError, TypeError) as exc:
             if len(batch) > 1:
                 mid = len(batch) // 2
@@ -232,20 +350,28 @@ class OllamaPostProcessor:
                     mid,
                     len(batch) - mid,
                 )
-                left = self._process_batch_with_fallback(
-                    client, endpoint, system_prompt, batch[:mid]
+                left, left_ok = self._process_batch_with_fallback(
+                    client,
+                    endpoint,
+                    system_prompt,
+                    batch[:mid],
+                    strict_http=strict_http,
                 )
-                right = self._process_batch_with_fallback(
-                    client, endpoint, system_prompt, batch[mid:]
+                right, right_ok = self._process_batch_with_fallback(
+                    client,
+                    endpoint,
+                    system_prompt,
+                    batch[mid:],
+                    strict_http=strict_http,
                 )
-                return [*left, *right]
+                return [*left, *right], left_ok + right_ok
             logger.warning(
                 "Ollama post-processing failed for batch starting at cue %d; "
                 "falling back to raw cues: %s",
                 batch[0].index,
                 exc,
             )
-            return batch
+            return batch, 0
 
 
-__all__ = ["OllamaPostProcessor"]
+__all__ = ["OllamaPostProcessor", "OllamaTranslationError"]
