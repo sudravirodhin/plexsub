@@ -1,6 +1,6 @@
 [plex]
 url = "http://127.0.0.1:32400"
-token = "YOUR_X_PLEX_TOKEN"
+token = "YOUR_X_PLEX_TOKEN"  # Or set PLEXSUB_PLEX_TOKEN / PLEX_TOKEN in env (PLEXSUB_PLEX_TOKEN wins)
 libraries = ["Movies", "TV Shows"]
 
 [plex.path_map]

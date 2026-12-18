@@ -126,7 +126,7 @@ class Watermark:
 ```
 
 ## 4. Configuration Schema (`src/plexsub/config.py`)
-Loaded via `tomllib` and validated with Pydantic v2 (`Config.load(path: Path)`). Supports env overrides `PLEXSUB_CONFIG`, `PLEXSUB_PLEX_TOKEN`, `PLEXSUB_WEBHOOK_SECRET`, `PLEXSUB_OPENSUBTITLES_API_KEY`, `PLEXSUB_OPENSUBTITLES_USERNAME`, and `PLEXSUB_OPENSUBTITLES_PASSWORD`.
+Loaded via `tomllib` and validated with Pydantic v2 (`Config.load(path: Path)`). Supports env overrides `PLEXSUB_CONFIG`, `PLEXSUB_PLEX_TOKEN` (with fallback to shared `PLEX_TOKEN`), `PLEXSUB_WEBHOOK_SECRET`, `PLEXSUB_OPENSUBTITLES_API_KEY`, `PLEXSUB_OPENSUBTITLES_USERNAME`, and `PLEXSUB_OPENSUBTITLES_PASSWORD`.
 
 ```toml
 [plex]

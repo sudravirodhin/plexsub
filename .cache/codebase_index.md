@@ -1,8 +1,8 @@
 # Codebase Index
-Auto-generated map of `14` source files (8,536 LOC). Read target `sym:Line` slices instead of whole files; reuse **Shared Helpers** before adding new utilities.
+Auto-generated map of `14` source files (8,539 LOC). Read target `sym:Line` slices instead of whole files; reuse **Shared Helpers** before adding new utilities.
 
 ## 1. Shared Helpers & Canonical Utilities
-- `src/plexsub/config.py` (164L): `PlexConfig:13`, `SubtitlesConfig:22`, `AsrConfig:39`, `OllamaConfig:57`, `OpenSubtitlesConfig:71`, `WebhookConfig:92`, `StorageConfig:100`, `Config:106`
+- `src/plexsub/config.py` (167L): `PlexConfig:13`, `SubtitlesConfig:22`, `AsrConfig:39`, `OllamaConfig:57`, `OpenSubtitlesConfig:71`, `WebhookConfig:92`, `StorageConfig:100`, `Config:106`
 - `src/plexsub/db.py` (731L): `JobStore:92`
 - `src/plexsub/models.py` (126L): `JobStatus:10`, `MediaItem:21`, `JobRecord:38`, `QualityReport:70`, `SubtitleCandidate:84`, `SubtitleCue:100`, `Watermark:110`
 - `src/plexsub/sync.py` (753L): `SyncCheckResult:61`, `parse_srt_text:94`, `parse_srt_bytes:142`, `parse_srt:147`, `count_non_latin_chars:152`, `build_target_srt_path:157`, `compute_sync_consensus:219`, `analyze_srt_quality:285`, `sync_cues_with_alass:377`, `build_vad_reference_cues:423`, `match_window_dialogue:478`, `verify_windowed_cross_lingual_iou:624`, `verify_cues_against_reference:678`
@@ -14,7 +14,7 @@ Auto-generated map of `14` source files (8,536 LOC). Read target `sym:Line` slic
 - `scripts/refresh_cache.py` (342L): `load_ignore_globs:101`, `is_excluded:115`, `extract_module_info:157`, `detect_src_dirs:178`, `render_markdown:198`, `main:267`
 - `src/plexsub/__init__.py` (5L)
 - `src/plexsub/cli.py` (983L): `parse_since:76`, `sync:255`, `serve:354`, `retry:431`, `status:473`, `scan:559`, `translate:691`, `analyze:812`, `upgrade:882`
-- `src/plexsub/config.py` (164L): `PlexConfig:13`, `SubtitlesConfig:22`, `AsrConfig:39`, `OllamaConfig:57`, `OpenSubtitlesConfig:71`, `WebhookConfig:92`, `StorageConfig:100`, `Config:106`
+- `src/plexsub/config.py` (167L): `PlexConfig:13`, `SubtitlesConfig:22`, `AsrConfig:39`, `OllamaConfig:57`, `OpenSubtitlesConfig:71`, `WebhookConfig:92`, `StorageConfig:100`, `Config:106`
 - `src/plexsub/db.py` (731L): `JobStore:92`
 - `src/plexsub/local.py` (1979L): `MediaProbe:83`, `ScanOutcome:95`, `UpgradeOutcome:105`, `UpgradeSummary:117`, `discover_videos:172`, `find_existing_target_sidecar:295`, `find_subdir_target_srt:363`, `probe_media_streams:426`, `clean_ass_dialogue:488`, `extract_embedded_subtitles:519`, `shift_cues:582`, `backup_file:607`, `verify_srt_sync:633`, `LocalScanner:782`, `SubtitleUpgrader:1507`
 - `src/plexsub/models.py` (126L): `JobStatus:10`, `MediaItem:21`, `JobRecord:38`, `QualityReport:70`, `SubtitleCandidate:84`, `SubtitleCue:100`, `Watermark:110`

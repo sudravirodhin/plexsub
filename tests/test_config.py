@@ -40,7 +40,9 @@ def test_models_are_frozen_and_status_values_match_spec(tmp_path: Path) -> None:
     assert cue.index == 1
 
 
-def test_load_example_config() -> None:
+def test_load_example_config(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("PLEXSUB_PLEX_TOKEN", raising=False)
+    monkeypatch.delenv("PLEX_TOKEN", raising=False)
     example_path = Path(__file__).resolve().parent.parent / "config.example.toml"
     cfg = Config.load(example_path)
     assert cfg.plex.url == "http://127.0.0.1:32400"
@@ -112,6 +114,22 @@ def test_load_ollama_think_and_temperature(tmp_path: Path) -> None:
     assert cfg.ollama.model == "qwen3:14b"
     assert cfg.ollama.think is True
     assert cfg.ollama.temperature == 0.5
+
+
+def test_load_plex_token_fallback_and_precedence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    cfg_file = tmp_path / "custom.toml"
+    cfg_file.write_text('[plex]\ntoken = "toml-token"\n', encoding="utf-8")
+
+    monkeypatch.delenv("PLEXSUB_PLEX_TOKEN", raising=False)
+    monkeypatch.setenv("PLEX_TOKEN", "shared-plex-token")
+    cfg = Config.load(cfg_file)
+    assert cfg.plex.token == "shared-plex-token"
+
+    monkeypatch.setenv("PLEXSUB_PLEX_TOKEN", "explicit-override-token")
+    cfg = Config.load(cfg_file)
+    assert cfg.plex.token == "explicit-override-token"
 
 
 def test_load_missing_config_raises(tmp_path: Path) -> None:

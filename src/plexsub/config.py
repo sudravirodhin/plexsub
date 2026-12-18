@@ -125,7 +125,10 @@ class Config(BaseModel):
         with resolved_path.open("rb") as fh:
             raw = tomllib.load(fh)
 
-        plex_token = os.environ.get("PLEXSUB_PLEX_TOKEN", "")
+        plex_token = (
+            os.environ.get("PLEXSUB_PLEX_TOKEN", "").strip()
+            or os.environ.get("PLEX_TOKEN", "").strip()
+        )
         if plex_token:
             plex_section = raw.setdefault("plex", {})
             if isinstance(plex_section, dict):

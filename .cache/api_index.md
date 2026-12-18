@@ -4,7 +4,7 @@ Raw sources: `SPEC.md`, `config.example.toml` (`74L`), `src/plexsub/{cli,webhook
 ## 1. `SPEC.md` & `config.example.toml` Line Directory
 - **`SPEC.md`**: `L3` Overview | `L12` Dependencies | `L31` Shared Contracts (`models.py`) | `L128` Config Schema | `L208` SQLite Schema (`L253` `JobStore` API) | `L278` `plex.py` | `L295` `transcribe.py` | `L309` `postprocess.py` | `L318` `webhook.py` | `L329` `worker.py` + CLI | `L350` `local.py` + `opensubtitles.py` + `sync.py`
 - **`config.example.toml` (`74L`)**: `L1-8` `[plex]` | `L10-22` `[subtitles]` | `L24-37` `[asr]` | `L39-48` `[ollama]` | `L50-66` `[opensubtitles]` | `L68-71` `[webhook]` | `L73-74` `[storage]`
-- **Env overrides (`config.py`)**: `PLEXSUB_CONFIG`, `PLEXSUB_PLEX_TOKEN`, `PLEXSUB_WEBHOOK_SECRET`, `PLEXSUB_OPENSUBTITLES_API_KEY`, `PLEXSUB_OPENSUBTITLES_USERNAME`, `PLEXSUB_OPENSUBTITLES_PASSWORD`
+- **Env overrides (`config.py`)**: `PLEXSUB_CONFIG`, `PLEXSUB_PLEX_TOKEN` (fallback: `PLEX_TOKEN`), `PLEXSUB_WEBHOOK_SECRET`, `PLEXSUB_OPENSUBTITLES_API_KEY`, `PLEXSUB_OPENSUBTITLES_USERNAME`, `PLEXSUB_OPENSUBTITLES_PASSWORD`
 
 ## 2. HTTP Endpoints
 | Service | Method & Path | Purpose / Key Constraints | Source |
